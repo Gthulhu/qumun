@@ -44,11 +44,15 @@ The scheduling policy is based on virtual runtime:
 
 ## Building
 
+The BPF half of the scheduler is written in Go, in `ebpf/main.go`, and compiled to a BPF object with
+[tinybpf](https://github.com/Gthulhu/tinybpf), which `ebpf/go.mod` pins and `go tool tinybpf` runs.
+
 Prerequisites:
-- Go 1.24+ (as required by `go.mod`)
-- LLVM/Clang 17+
-- libbpf
-- Linux kernel 6.12+ with sched_ext support
+- Go 1.26 (TinyGo 0.44 supports Go up to 1.26)
+- [TinyGo](https://tinygo.org/getting-started/install/) 0.44
+- LLVM 22+ `llvm-link`, `opt`, and `llc`, found in `/usr/lib/llvm-22/bin` or set with `LLVM_DIR`
+- Clang, libbpf, libelf, zlib, libzstd, and bpftool, for the userspace half
+- Linux kernel 6.12+ with sched_ext support, to run
 
 ## Usage
 
@@ -75,26 +79,13 @@ Build the scheduler with:
 make build
 ```
 
-This compiles the BPF program, builds libbpf, generates the skeleton, and builds the Go application.
+This compiles the BPF program (`make bpf` alone builds `ebpf/main.bpf.o`), builds libbpf, generates the skeleton,
+and builds the Go application.
 
-### BPF Forward-Progress Regression Tests
-
-```bash
-python3 scripts/test_bpf_progress.py
-```
-
-These unprivileged tests compile the actual dispatch/running/stopping/tick callback
-bodies with mocked kernel helpers using Clang. They check that pending work
-with no eligible scheduler thread falls through to other dispatch queues,
-successful scheduler dispatch retains priority and respects its batch limit,
-and running/stopping counters exclude all scheduler-process threads in
-user-space mode while still counting them in kernel mode. Scheduler threads
-also refresh the user-space heartbeat timestamp on entering a CPU.
-The per-task runtime watchdog excludes the same scheduler-process threads in
-user-space mode, since their running callback does not set task start timestamps.
-Kernel mode and ordinary tasks retain the existing watchdog behavior, including
-the strict 500 ms threshold and the disabled-watchdog/missing-context cases.
-These tests do not replace BPF verifier or live-kernel watchdog testing.
+tinybpf copies the prototypes of the sched_ext kfuncs the BPF program calls from `ebpf/sched_ext.btf`, which
+`make sched-ext-btf` regenerates from the scx submodule's `vmlinux.h` after a kfunc is added to `ebpf/main.go` and
+`ebpf/tools/kfuncs.bpf.c`. To build against another kernel's BTF, such as the running one's, pass
+`KERNEL_BTF=/sys/kernel/btf/vmlinux`.
 
 The opt-in loop-preemption experiment registers `usersched_loop_tid` through
 `SetUserSchedLoopTid` after pinning the Go loop. Only wakeup enqueues for that TID
@@ -117,9 +108,7 @@ passing it to the vtime DSQ, then kicks only a still-running ordinary task with 
 later deadline. Scheduler-process tasks and missing task contexts remain
 protected. Do not add a one-shot minimum-runtime rejection without a retry:
 the removed 100 us gate caused eligible wakeups to wait until another scheduling
-event. The callback harness covers sub-100 us preemption, rejection guards,
-reference releases, flag-disabled dispatch flags, affinity fallback, and previous
-full-burst reporting.
+event.
 
 Adaptive mode consumes one queued record directly via `ring_buffer__consume_n`
 on the pinned Go loop, without a C-to-Go callback or channel. The callback only

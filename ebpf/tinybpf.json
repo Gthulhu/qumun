@@ -1,0 +1,11 @@
+{
+  "build": {
+    "output": "main.bpf.o",
+    "kernel_btf": "sched_ext.btf",
+    "programs": {
+      "do_preempt": "syscall",
+      "rs_select_cpu": "syscall",
+      "enable_sibling_cpu": "syscall"
+    }
+  }
+}
