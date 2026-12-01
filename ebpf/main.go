@@ -511,14 +511,32 @@ func bpfCoreTypeExists(typ unsafe.Pointer) int32
 
 // --- scx library ---
 
-// scxBpfError reports a fatal error and makes the kernel disable the scheduler, as scx's scx_bpf_error does; msg
-// ends in a NUL.
-func scxBpfError(msg string, args ...uint64) {
+// newScxFmt returns a NUL-terminated scx_bpf_error format string. scx_bpf_error_bstr takes a non-const char *fmt,
+// which the verifier rejects for read-only memory such as a string literal, so each format lives in a writable
+// .data variable, as scx's scx_bpf_error macro does with static char ___fmt[].
+func newScxFmt(s string) (f [64]byte) {
+	copy(f[:len(f)-1], s)
+	return
+}
+
+//go:section .data
+var (
+	fmtInvalidCPU         = newScxFmt("Invalid cpu: %d")
+	fmtStatsTimerArm      = newScxFmt("Failed to arm stats timer")
+	fmtSchedTimerLookup   = newScxFmt("Failed to lookup scheduler timer")
+	fmtSchedTimerArm      = newScxFmt("Failed to arm scheduler timer")
+	fmtCreatePcpuDSQ      = newScxFmt("failed to create pcpu DSQ %d: %d")
+	fmtCreateSharedDSQ    = newScxFmt("failed to create shared DSQ: %d")
+	fmtCreateSchedulerDSQ = newScxFmt("failed to create scheduler DSQ: %d")
+)
+
+// scxBpfError reports a fatal error and makes the kernel disable the scheduler, as scx's scx_bpf_error does.
+func scxBpfError(f *[64]byte, args ...uint64) {
 	var data [2]uint64
 	for i := 0; i < len(args) && i < len(data); i++ {
 		data[i] = args[i]
 	}
-	bpfKfuncScxBpfErrorBstr(unsafe.Pointer(unsafe.StringData(msg)), unsafe.Pointer(&data), uint32(unsafe.Sizeof(data)))
+	bpfKfuncScxBpfErrorBstr(unsafe.Pointer(f), unsafe.Pointer(&data), uint32(unsafe.Sizeof(data)))
 }
 
 // scxBpfDsqInsert inserts p into a DSQ, through the kfunc the kernel has.
@@ -700,7 +718,7 @@ func userschedHasPendingTasks() bool {
 // cpuToDSQ returns a CPU's DSQ, or the shared DSQ for an invalid CPU.
 func cpuToDSQ(cpu int32) uint64 {
 	if cpu < 0 || cpu >= maxCPUs {
-		scxBpfError("Invalid cpu: %d\x00", uint64(cpu))
+		scxBpfError(&fmtInvalidCPU, uint64(cpu))
 		return sharedDSQ
 	}
 	return uint64(cpu)
@@ -1470,7 +1488,7 @@ func userschedTimerFn(m, key, timer unsafe.Pointer) int64 {
 		bpfKfuncBpfRcuReadUnlock()
 	}
 	if bpf.TimerStart(timer, userschedTimerNs, 0) != 0 {
-		scxBpfError("Failed to arm stats timer\x00")
+		scxBpfError(&fmtStatsTimerArm)
 	}
 	return 0
 }
@@ -1479,14 +1497,14 @@ func userschedTimerInit() int32 {
 	key := uint32(0)
 	t := (*userschedTimer)(bpf.MapLookupElem(unsafe.Pointer(&usersched_timer), unsafe.Pointer(&key)))
 	if t == nil {
-		scxBpfError("Failed to lookup scheduler timer\x00")
+		scxBpfError(&fmtSchedTimerLookup)
 		return errESRCH
 	}
 	bpf.TimerInit(unsafe.Pointer(&t.Timer), unsafe.Pointer(&usersched_timer), clockBoottime)
 	bpf.TimerSetCallback(unsafe.Pointer(&t.Timer), bpf.Callback(userschedTimerFn))
 	err := int32(bpf.TimerStart(unsafe.Pointer(&t.Timer), userschedTimerNs, 0))
 	if err != 0 {
-		scxBpfError("Failed to arm scheduler timer\x00")
+		scxBpfError(&fmtSchedTimerArm)
 	}
 	return err
 }
@@ -1524,7 +1542,7 @@ func dsqInit() int32 {
 			break
 		}
 		if err = bpfKfuncScxBpfCreateDsq(cpuToDSQ(*cpu), -1); err != 0 {
-			scxBpfError("failed to create pcpu DSQ %d: %d\x00", uint64(*cpu), uint64(err))
+			scxBpfError(&fmtCreatePcpuDSQ, uint64(*cpu), uint64(err))
 			break
 		}
 	}
@@ -1533,11 +1551,11 @@ func dsqInit() int32 {
 		return err
 	}
 	if err = bpfKfuncScxBpfCreateDsq(sharedDSQ, -1); err != 0 {
-		scxBpfError("failed to create shared DSQ: %d\x00", uint64(err))
+		scxBpfError(&fmtCreateSharedDSQ, uint64(err))
 		return err
 	}
 	if err = bpfKfuncScxBpfCreateDsq(schedDSQ, -1); err != 0 {
-		scxBpfError("failed to create scheduler DSQ: %d\x00", uint64(err))
+		scxBpfError(&fmtCreateSchedulerDSQ, uint64(err))
 		return err
 	}
 	return 0
