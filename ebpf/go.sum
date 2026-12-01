@@ -1,5 +1,5 @@
-github.com/Gthulhu/tinybpf v0.0.0-20261130065059-424b1412836f h1:8ArVq+fgK0U6zjqMF0MYHrOj2I45kHDztF7MizIuH9g=
-github.com/Gthulhu/tinybpf v0.0.0-20261130065059-424b1412836f/go.mod h1:lm9XkpKRQQh4TNuP71mfZmmXLN8uY//OCG29PSiifKQ=
+github.com/Gthulhu/tinybpf v0.0.0-20261201034232-db563962cd0d h1:buaWt6eZLJ+Y2QjxP8ilCtJpSn6Ko20ljjU33yjx6uA=
+github.com/Gthulhu/tinybpf v0.0.0-20261201034232-db563962cd0d/go.mod h1:lm9XkpKRQQh4TNuP71mfZmmXLN8uY//OCG29PSiifKQ=
 github.com/cilium/ebpf v0.22.0 h1:v2ktp0roffpMOj2MMf3idtCQZOsAoC4BJbAJN+ke2bY=
 github.com/cilium/ebpf v0.22.0/go.mod h1:CDzZbe2hC5JjlDC+CY3KFCzlYwN4gbxppYM+Z10bQt4=
 github.com/go-quicktest/qt v1.101.1-0.20240301121107-c6c8733fa1e6 h1:teYtXy9B7y5lHTp8V9KPxpYRAVA7dozigQcMiBust1s=

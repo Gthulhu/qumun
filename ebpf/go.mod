@@ -2,7 +2,7 @@ module github.com/Gthulhu/qumun/ebpf
 
 go 1.26.0
 
-replace github.com/kyleseneker/tinybpf => github.com/Gthulhu/tinybpf v0.0.0-20261130065059-424b1412836f
+replace github.com/kyleseneker/tinybpf => github.com/Gthulhu/tinybpf v0.0.0-20261201034232-db563962cd0d
 
 tool github.com/kyleseneker/tinybpf/cmd/tinybpf
 
