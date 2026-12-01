@@ -351,8 +351,11 @@ type bpfCoreTaskStruct struct {
 	Scx               bpfCoreSchedExtEntity
 }
 
+// bpfCoreScxExitKind is enum scx_exit_kind.
+type bpfCoreScxExitKind int32
+
 type bpfCoreScxExitInfo struct {
-	Kind     int32
+	Kind     bpfCoreScxExitKind
 	ExitCode int64
 	Reason   unsafe.Pointer
 	Msg      unsafe.Pointer
@@ -1630,7 +1633,7 @@ func goland_exit(ctx unsafe.Pointer) int32 {
 		uei.ExitCode = ei.ExitCode
 	}
 	// A compare-and-swap for its memory barrier.
-	atomic.CompareAndSwapInt32(&uei.Kind, uei.Kind, ei.Kind)
+	atomic.CompareAndSwapInt32(&uei.Kind, uei.Kind, int32(ei.Kind))
 	return 0
 }
 
