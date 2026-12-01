@@ -249,30 +249,33 @@ var max_time_watchdog bool = true
 //go:section .rodata
 var uei_dump_len uint32
 
-// Scheduler state and statistics, which userspace reads and, for nr_scheduled and nr_queued, writes.
+// Scheduler state and statistics, which userspace reads and, for nr_scheduled and nr_queued, writes. qumun's
+// userspace decodes .bss from its start as the C object lays it out, so the variables are declared in that order,
+// which TinyGo keeps, and nr_failed_dispatches, which no program uses, is kept by main.
 var (
-	usersched_last_run_at     uint64
-	nr_cpu_ids                uint64
-	nr_queued                 uint64 // tasks sent to userspace and not yet consumed
-	nr_scheduled              uint64 // tasks userspace has yet to dispatch
-	nr_running                uint64
-	nr_online_cpus            uint64
-	nr_user_dispatches        uint64
-	nr_kernel_dispatches      uint64
-	nr_cancel_dispatches      uint64
-	nr_bounce_dispatches      uint64
-	nr_failed_dispatches      uint64
-	nr_sched_congested        uint64
-	vtime_now                 uint64 // the global vruntime, in kernel mode
-	usersched_loop_tid        uint32 // set only for the loop wakeup preemption experiment
-	usersched_last_preempt_at uint64
-	usersched_needed          uint32 // whether the userspace scheduler should run
+	nr_running            uint64
+	nr_queued             uint64 // tasks sent to userspace and not yet consumed
+	nr_scheduled          uint64 // tasks userspace has yet to dispatch
+	nr_online_cpus        uint64
+	usersched_last_run_at uint64
+	nr_user_dispatches    uint64
+	nr_kernel_dispatches  uint64
+	nr_cancel_dispatches  uint64
+	nr_bounce_dispatches  uint64
+	nr_failed_dispatches  uint64
+	nr_sched_congested    uint64
+	usersched_loop_tid    uint32 // set only for the loop wakeup preemption experiment
 
 	adaptive_requests    uint64
 	adaptive_preempts    uint64
 	adaptive_no_running  uint64
 	adaptive_not_earlier uint64
 	adaptive_protected   uint64
+
+	vtime_now                 uint64 // the global vruntime, in kernel mode
+	usersched_last_preempt_at uint64
+	usersched_needed          uint32 // whether the userspace scheduler should run
+	nr_cpu_ids                uint64
 )
 
 // userExitInfo is struct user_exit_info, which the exit operation fills in for userspace.
@@ -516,22 +519,33 @@ func bpfCoreTypeExists(typ unsafe.Pointer) int32
 
 // newScxFmt returns a NUL-terminated scx_bpf_error format string. scx_bpf_error_bstr takes a non-const char *fmt,
 // which the verifier rejects for read-only memory such as a string literal, so each format lives in a writable
-// .data variable, as scx's scx_bpf_error macro does with static char ___fmt[].
+// variable, as scx's scx_bpf_error macro does with static char ___fmt[]. They are in .data.fmt, a map of their own,
+// rather than .data, where TinyGo would put them before uei, which qumun's userspace reads at .data's start.
 func newScxFmt(s string) (f [64]byte) {
 	copy(f[:len(f)-1], s)
 	return
 }
 
-//go:section .data
-var (
-	fmtInvalidCPU         = newScxFmt("Invalid cpu: %d")
-	fmtStatsTimerArm      = newScxFmt("Failed to arm stats timer")
-	fmtSchedTimerLookup   = newScxFmt("Failed to lookup scheduler timer")
-	fmtSchedTimerArm      = newScxFmt("Failed to arm scheduler timer")
-	fmtCreatePcpuDSQ      = newScxFmt("failed to create pcpu DSQ %d: %d")
-	fmtCreateSharedDSQ    = newScxFmt("failed to create shared DSQ: %d")
-	fmtCreateSchedulerDSQ = newScxFmt("failed to create scheduler DSQ: %d")
-)
+//go:section .data.fmt
+var fmtInvalidCPU = newScxFmt("Invalid cpu: %d")
+
+//go:section .data.fmt
+var fmtStatsTimerArm = newScxFmt("Failed to arm stats timer")
+
+//go:section .data.fmt
+var fmtSchedTimerLookup = newScxFmt("Failed to lookup scheduler timer")
+
+//go:section .data.fmt
+var fmtSchedTimerArm = newScxFmt("Failed to arm scheduler timer")
+
+//go:section .data.fmt
+var fmtCreatePcpuDSQ = newScxFmt("failed to create pcpu DSQ %d: %d")
+
+//go:section .data.fmt
+var fmtCreateSharedDSQ = newScxFmt("failed to create shared DSQ: %d")
+
+//go:section .data.fmt
+var fmtCreateSchedulerDSQ = newScxFmt("failed to create scheduler DSQ: %d")
 
 // scxBpfError reports a fatal error and makes the kernel disable the scheduler, as scx's scx_bpf_error does.
 func scxBpfError(f *[64]byte, args ...uint64) {
@@ -1717,12 +1731,13 @@ var goland = bpfCoreSchedExtOps{
 }
 
 // keep takes the addresses of variables no program reads, so TinyGo emits them: the C object has every sched_ext
-// enumerator, and qumun's loader sets them all through its skeleton.
+// enumerator, and qumun's loader sets them all through its skeleton, and userspace reads nr_failed_dispatches.
 func keep(...unsafe.Pointer) {}
 
 func main() {
 	bpf.StructOps(unsafe.Pointer(&goland))
 	keep(
+		unsafe.Pointer(&nr_failed_dispatches),
 		unsafe.Pointer(&__SCX_OPS_NAME_LEN),
 		unsafe.Pointer(&__SCX_SLICE_DFL),
 		unsafe.Pointer(&__SCX_SLICE_INF),
