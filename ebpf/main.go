@@ -511,12 +511,10 @@ func bpfCoreTypeExists(typ unsafe.Pointer) int32
 
 // --- scx library ---
 
-// scxFmt holds a NUL-terminated scx_bpf_error format string. scx_bpf_error_bstr takes a non-const char *fmt,
+// newScxFmt returns a NUL-terminated scx_bpf_error format string. scx_bpf_error_bstr takes a non-const char *fmt,
 // which the verifier rejects for read-only memory such as a string literal, so each format lives in a writable
 // .data variable, as scx's scx_bpf_error macro does with static char ___fmt[].
-type scxFmt [64]byte
-
-func newScxFmt(s string) (f scxFmt) {
+func newScxFmt(s string) (f [64]byte) {
 	copy(f[:len(f)-1], s)
 	return
 }
@@ -533,7 +531,7 @@ var (
 )
 
 // scxBpfError reports a fatal error and makes the kernel disable the scheduler, as scx's scx_bpf_error does.
-func scxBpfError(f *scxFmt, args ...uint64) {
+func scxBpfError(f *[64]byte, args ...uint64) {
 	var data [2]uint64
 	for i := 0; i < len(args) && i < len(data); i++ {
 		data[i] = args[i]
