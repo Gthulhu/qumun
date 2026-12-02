@@ -352,6 +352,8 @@ type bpfCoreTaskStruct struct {
 	CpusPtr           unsafe.Pointer // const struct cpumask *
 	MigrationDisabled uint16
 	Scx               bpfCoreSchedExtEntity
+	// RcuReadLockNesting exists only in a kernel built with CONFIG_PREEMPT_RCU; isMigrationDisabled checks for it.
+	RcuReadLockNesting int32
 }
 
 // bpfCoreScxExitKind is enum scx_exit_kind.
@@ -453,11 +455,11 @@ type bpfIterNum struct {
 	Opaque [1]uint64
 }
 
-// Kernel configuration and per-CPU variables, which scx's common.bpf.h and percpu.bpf.h declare.
+// The kernel version and per-CPU variables, which scx's common.bpf.h and percpu.bpf.h declare. libbpf sets
+// LINUX_KERNEL_VERSION itself; a __kconfig variable such as CONFIG_PREEMPT_RCU would make it read the kernel's
+// Kconfig, which kernels without /proc/config.gz or /boot/config-* (virtme-ng's, for one) fail to load the object
+// over, so isMigrationDisabled tests CONFIG_PREEMPT_RCU through a task_struct field instead.
 //
-//go:extern CONFIG_PREEMPT_RCU
-var CONFIG_PREEMPT_RCU bool
-
 //go:extern LINUX_KERNEL_VERSION
 var LINUX_KERNEL_VERSION uint32
 
@@ -629,7 +631,8 @@ func isMigrationDisabled(p *bpfCoreTaskStruct) bool {
 		return false
 	}
 	if p.MigrationDisabled == 1 {
-		if CONFIG_PREEMPT_RCU {
+		// CONFIG_PREEMPT_RCU, which adds task_struct's rcu_read_lock_nesting.
+		if bpfCoreFieldExists(unsafe.Pointer(&p.RcuReadLockNesting)) != 0 {
 			return uintptr(bpf.GetCurrentTaskBtf()) != uintptr(unsafe.Pointer(p))
 		}
 		if LINUX_KERNEL_VERSION >= 6<<16|18<<8 {
