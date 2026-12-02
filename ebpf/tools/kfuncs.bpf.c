@@ -24,5 +24,7 @@ int kfuncs(void *ctx)
 	REF(scx_bpf_dsq_insert___v2___compat) REF(scx_bpf_dsq_insert___v1) REF(__scx_bpf_dsq_insert_vtime)
 	REF(scx_bpf_dsq_insert_vtime___compat) REF(scx_bpf_dsq_move_to_local___v2)
 	REF(scx_bpf_dsq_move_to_local___v1) REF(__scx_bpf_select_cpu_and) REF(scx_bpf_select_cpu_and___compat)
+	/* The pre-6.13 names, which compat.bpf.h falls back to and declares with flavors. */
+	REF(scx_bpf_dispatch___compat) REF(scx_bpf_dispatch_vtime___compat) REF(scx_bpf_consume___old)
 	return 0;
 }
