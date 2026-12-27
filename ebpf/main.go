@@ -42,6 +42,7 @@ const (
 	maxWakeupFreq        = 64
 	starvationMs         = 5000
 	runtimeThresholdNs   = 500000000 // THRESHOLD
+	priorityRunLimitNs   = 100 * nsecPerMsec
 	starvationThreshNs   = starvationMs * nsecPerMsec / 10
 	taskCommLen          = 16
 	errENOMEM            = -12
@@ -788,28 +789,93 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 
 	cpu := bpfKfuncScxBpfPickIdleCpu(p.CpusPtr, 0)
 	if cpu == errEBUSY {
-		cpu = prevCPU
+		cpu = preemptibleCPU(p, prevCPU, taskPrio)
 	}
 	if cpu < 0 {
 		return false
 	}
 	flags := __SCX_ENQ_PREEMPT
-	if cur := (*uint32)(bpf.MapLookupElem(unsafe.Pointer(&running_task), unsafe.Pointer(&cpu))); cur != nil {
-		curPid := *cur
-		runningPrio := uint32(defaultPriorityLevel)
-		if rp := (*uint32)(bpf.MapLookupElem(unsafe.Pointer(&priority_tasks_prio), unsafe.Pointer(&curPid))); rp != nil {
-			runningPrio = *rp
-		} else if bpf.MapLookupElem(unsafe.Pointer(&priority_tasks), unsafe.Pointer(&curPid)) != nil {
-			runningPrio = 0
-		}
+	if taskPrio >= runningPriority(cpu) {
 		// Preempt only a task of strictly lower priority.
-		if taskPrio >= runningPrio {
-			flags = __SCX_ENQ_HEAD
-		}
+		flags = __SCX_ENQ_HEAD
+	} else {
+		// p takes the CPU over. Record it now rather than when p starts, so that a priority task that wakes in
+		// between looks for another CPU instead of preempting p's.
+		bpf.MapUpdateElem(unsafe.Pointer(&running_task), unsafe.Pointer(&cpu), unsafe.Pointer(&pid), bpf.Any)
 	}
 	scxBpfDsqInsert(p, __SCX_DSQ_LOCAL_ON|uint64(uint32(cpu)), prioSlice, flags)
 	atomic.AddUint64(dispatchCounter, 1)
 	bpfKfuncScxBpfKickCpu(cpu, __SCX_KICK_IDLE)
+	return true
+}
+
+// priorityLevel returns pid's priority level, or defaultPriorityLevel for a task without one.
+func priorityLevel(pid uint32) uint32 {
+	if level := (*uint32)(bpf.MapLookupElem(unsafe.Pointer(&priority_tasks_prio), unsafe.Pointer(&pid))); level != nil {
+		return *level
+	}
+	if bpf.MapLookupElem(unsafe.Pointer(&priority_tasks), unsafe.Pointer(&pid)) != nil {
+		return 0
+	}
+	return defaultPriorityLevel
+}
+
+// runningPriority returns the priority level of the task running on cpu.
+func runningPriority(cpu int32) uint32 {
+	pid := (*uint32)(bpf.MapLookupElem(unsafe.Pointer(&running_task), unsafe.Pointer(&cpu)))
+	if pid == nil {
+		return defaultPriorityLevel
+	}
+	return priorityLevel(*pid)
+}
+
+// preemptibleCPU returns the CPU where a task of level taskPrio should run when no CPU is idle: prevCPU if it runs a
+// task of lower priority, else the allowed CPU that runs the task of lowest priority. A local DSQ is not balanced
+// between CPUs, so waiting on prevCPU for a task of the same level would leave p there while other CPUs run tasks it
+// can preempt. If no CPU runs a task of lower priority, it returns prevCPU.
+func preemptibleCPU(p *bpfCoreTaskStruct, prevCPU int32, taskPrio uint32) int32 {
+	if p.NrCpusAllowed == 1 || runningPriority(prevCPU) > taskPrio {
+		return prevCPU
+	}
+	best, bestPrio := prevCPU, taskPrio
+	var it bpfIterNum
+	bpfKfuncBpfIterNumNew(unsafe.Pointer(&it), 0, int32(nr_cpu_ids))
+	for {
+		i := (*int32)(bpfKfuncBpfIterNumNext(unsafe.Pointer(&it)))
+		if i == nil {
+			break
+		}
+		cpu := *i
+		if !bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr) {
+			continue
+		}
+		if prio := runningPriority(cpu); prio > bestPrio {
+			best, bestPrio = cpu, prio
+			if prio == defaultPriorityLevel {
+				break
+			}
+		}
+	}
+	bpfKfuncBpfIterNumDestroy(unsafe.Pointer(&it))
+	return best
+}
+
+// extendPriorityTask gives prev another slice if it is a preemptive priority task that wants to keep running, and
+// reports whether it did. Without it, a level 0-9 task that outlives its slice waits for a whole slice of whichever
+// task the DSQs hold, even one it could preempt: the kernel picks that task before it enqueues prev again. The kernel
+// calls ops.dispatch only while the local DSQ is empty, so tasks of the same level on this CPU still take turns. After
+// priorityRunLimitNs without a break the DSQs get their turn, so a priority task that never sleeps cannot starve them.
+func extendPriorityTask(prev *bpfCoreTaskStruct) bool {
+	pid := uint32(prev.Pid)
+	slice := (*uint64)(bpf.MapLookupElem(unsafe.Pointer(&priority_tasks), unsafe.Pointer(&pid)))
+	if slice == nil || priorityLevel(pid) >= 10 {
+		return false
+	}
+	tctx := tryLookupTaskCtx(prev)
+	if tctx == nil || scxBpfNow()-tctx.StartTs >= priorityRunLimitNs {
+		return false
+	}
+	prev.Scx.Slice = *slice
 	return true
 }
 
@@ -1326,6 +1392,9 @@ func goland_dispatch(ctx unsafe.Pointer) int32 {
 	cpu, prev := args.CPU, args.Prev
 
 	if kernel_mode {
+		if prev != nil && keepRunning(prev) && extendPriorityTask(prev) {
+			return 0
+		}
 		if scxBpfDsqMoveToLocal(cpuToDSQ(cpu), 0) || scxBpfDsqMoveToLocal(sharedDSQ, 0) {
 			return 0
 		}

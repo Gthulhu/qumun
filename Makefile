@@ -69,6 +69,14 @@ test: build
 	@chmod +x scripts/test_scheduler.sh
 	@vng -r v6.12.2 -- bash scripts/test_scheduler.sh
 
+# Checks kernel mode's treatment of priority tasks in a guest without idle CPUs. VNG_KERNEL is the kernel to boot.
+VNG_KERNEL ?= v6.12.2
+.PHONY: test-priority
+test-priority: build
+	$(CGOFLAG) go test -c -o priority.test -ldflags="$(GO_LDFLAGS)" ./goland_core
+	vng -r $(VNG_KERNEL) --cpus 4 --user root -- \
+		env QUMUN_KERNEL_TEST_OBJ=$(BASEDIR)/ebpf/main.bpf.o ./priority.test -test.v -test.run TestPriorityKernelMode
+
 .PHONY: libbpf-uapi
 libbpf-uapi: $(LIBBPF_SRC)
 	UAPIDIR=$(LIBBPF_DESTDIR) \

@@ -8,3 +8,5 @@ output
 main
 scx
 libwrapper.a
+
+priority.test
