@@ -44,6 +44,7 @@ const (
 	starvationMs         = 5000
 	runtimeThresholdNs   = 500000000 // THRESHOLD
 	priorityRunLimitNs   = 100 * nsecPerMsec
+	priorityActiveNs     = 1000 * nsecPerMsec
 	starvationThreshNs   = starvationMs * nsecPerMsec / 10
 	taskCommLen          = 16
 	errENOMEM            = -12
@@ -229,6 +230,9 @@ var early_processing bool
 
 //go:section .rodata
 var default_slice uint64 = 20000000
+
+// priority_last_at is when a preemptive priority task was last dispatched.
+var priority_last_at uint64
 
 //go:section .rodata
 var builtin_idle bool // use the kernel's idle CPU selection
@@ -806,6 +810,7 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 	if cpu < 0 {
 		return false
 	}
+	priority_last_at = scxBpfNow()
 	flags := __SCX_ENQ_PREEMPT
 	if taskPrio >= runningPriority(cpu) {
 		// Preempt only a task of strictly lower priority.
@@ -1105,7 +1110,12 @@ func taskDeadline(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) uint64 {
 }
 
 // taskSlice returns a time slice scaled by p's weight and the number of waiting tasks, in kernel mode.
-func taskSlice(p *bpfCoreTaskStruct, cpu int32) uint64 {
+func taskSlice(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) uint64 {
+	// A task that has used a whole slice without sleeping gains nothing from switching more often, and the tasks that
+	// need the CPU soon preempt it.
+	if tctx != nil && tctx.AwakeVtime >= default_slice && scxBpfNow()-priority_last_at < priorityActiveNs {
+		return scaleByTaskWeight(p, default_slice)
+	}
 	nrWait := uint64(bpfKfuncScxBpfDsqNrQueued(cpuToDSQ(cpu))) + uint64(bpfKfuncScxBpfDsqNrQueued(sharedDSQ))
 	if nrWait < 1 {
 		nrWait = 1
@@ -1121,7 +1131,7 @@ func dispatchTaskKernelMode(p *bpfCoreTaskStruct, dsq uint64, cpu int32, enqFlag
 	if tctx == nil {
 		scxBpfDsqInsertVtime(p, dsq, default_slice, p.Scx.DsqVtime, enqFlags)
 	} else {
-		scxBpfDsqInsertVtime(p, dsq, taskSlice(p, cpu), taskDeadline(p, cpu, tctx), enqFlags)
+		scxBpfDsqInsertVtime(p, dsq, taskSlice(p, cpu, tctx), taskDeadline(p, cpu, tctx), enqFlags)
 	}
 	atomic.AddUint64(&nr_kernel_dispatches, 1)
 }
@@ -1260,7 +1270,7 @@ func enqueueTaskKernelMode(p *bpfCoreTaskStruct, enqFlags uint64) {
 
 	// Per-CPU kthreads, kswapd, and khugepaged run first on their CPUs, as stalling them can stall the system.
 	if (isKthread(p) && p.NrCpusAllowed == 1) || isKswapd(p) || isKhugepaged(p) {
-		scxBpfDsqInsert(p, __SCX_DSQ_LOCAL, taskSlice(p, prevCPU), enqFlags)
+		scxBpfDsqInsert(p, __SCX_DSQ_LOCAL, taskSlice(p, prevCPU, nil), enqFlags)
 		atomic.AddUint64(&nr_kernel_dispatches, 1)
 		return
 	}
@@ -1379,7 +1389,7 @@ func goland_dispatch(ctx unsafe.Pointer, cpu int32, prev *bpfCoreTaskStruct) int
 		}
 		// No other task wants to run: give the current one another slice.
 		if prev != nil && keepRunning(prev) {
-			prev.Scx.Slice = taskSlice(prev, cpu)
+			prev.Scx.Slice = taskSlice(prev, cpu, tryLookupTaskCtx(prev))
 		}
 		return 0
 	}
