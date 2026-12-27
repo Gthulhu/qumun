@@ -62,10 +62,14 @@ test-hotpath: build
 bench-select-cpu:
 	$(CGOFLAG) go test -v -ldflags="$(GO_LDFLAGS)" ./goland_core -run='^$$' -bench=BenchmarkSelectCPU -benchmem -count=5
 
+# The kernel make test boots, which vng downloads from Ubuntu's mainline archive. The archive drops point releases, so
+# this is a base release.
+KERNEL_VERSION ?= 6.12
+
 test: build
-	@echo "Running scheduler test..."
+	@echo "Running scheduler test on $(KERNEL_VERSION)..."
 	@chmod +x scripts/test_scheduler.sh
-	@vng -r v6.12.2 -- bash scripts/test_scheduler.sh
+	@vng -r v$(KERNEL_VERSION) -- bash scripts/test_scheduler.sh
 
 .PHONY: libbpf-uapi
 libbpf-uapi: $(LIBBPF_SRC)
