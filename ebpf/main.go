@@ -864,23 +864,29 @@ func preemptibleCPU(p *bpfCoreTaskStruct, prevCPU int32, taskPrio uint32) int32 
 	return best
 }
 
-// extendPriorityTask gives prev another slice if it is a preemptive priority task that wants to keep running, and
-// reports whether it did. Without it, a level 0-9 task that outlives its slice waits for a whole slice of whichever
-// task the DSQs hold, even one it could preempt: the kernel picks that task before it enqueues prev again. The kernel
-// calls ops.dispatch only while the local DSQ is empty, so tasks of the same level on this CPU still take turns. After
-// priorityRunLimitNs without a break the DSQs get their turn, so a priority task that never sleeps cannot starve them.
-func extendPriorityTask(prev *bpfCoreTaskStruct) bool {
-	pid := uint32(prev.Pid)
+// extendPriorityTask gives p, the task running on this CPU, another slice if it has used its own up and is a preemptive
+// priority task. Without it, a level 0-9 task that outlives its slice waits for a whole slice of whichever task the
+// DSQs hold, even one it could preempt: the kernel picks that task before it enqueues p again.
+//
+// It runs from ops.tick, whose caller looks at the slice next. ops.dispatch is too late: before 6.13, and in early
+// 6.12.y, the kernel does not look at prev's slice after it, and p would stall in the local DSQ.
+//
+// A task in the local DSQ keeps its turn, whether it preempts p or has the same level. After priorityRunLimitNs without
+// a break the other DSQs get theirs, so a priority task that never sleeps cannot starve them.
+func extendPriorityTask(p *bpfCoreTaskStruct) {
+	if p.Scx.Slice != 0 {
+		return
+	}
+	pid := uint32(p.Pid)
 	slice := priority_tasks.Lookup(&pid)
-	if slice == nil || priorityLevel(pid) >= 10 {
-		return false
+	if slice == nil || priorityLevel(pid) >= 10 || bpfKfuncScxBpfDsqNrQueued(__SCX_DSQ_LOCAL) != 0 {
+		return
 	}
-	tctx := tryLookupTaskCtx(prev)
+	tctx := tryLookupTaskCtx(p)
 	if tctx == nil || scxBpfNow()-tctx.StartTs >= priorityRunLimitNs {
-		return false
+		return
 	}
-	prev.Scx.Slice = *slice
-	return true
+	p.Scx.Slice = *slice
 }
 
 func cpusShareCache(thisCPU, thatCPU int32) bool {
@@ -1368,9 +1374,6 @@ func keepRunning(p *bpfCoreTaskStruct) bool { return isQueued(p) }
 
 func goland_dispatch(ctx unsafe.Pointer, cpu int32, prev *bpfCoreTaskStruct) int32 {
 	if kernel_mode {
-		if prev != nil && keepRunning(prev) && extendPriorityTask(prev) {
-			return 0
-		}
 		if scxBpfDsqMoveToLocal(cpuToDSQ(cpu), 0) || scxBpfDsqMoveToLocal(sharedDSQ, 0) {
 			return 0
 		}
@@ -1646,6 +1649,9 @@ func goland_update_idle(ctx unsafe.Pointer, cpu int32, idle bool) int32 {
 
 // goland_tick preempts a task that has run for longer than the watchdog threshold.
 func goland_tick(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
+	if kernel_mode {
+		extendPriorityTask(p)
+	}
 	if !max_time_watchdog || (!kernel_mode && isBelongUserschedTask(p)) {
 		return 0
 	}
