@@ -7,7 +7,9 @@
 // variable the loader sets, it schedules every task by deadline in BPF, as scx_bpfland does.
 //
 // The object's maps, programs, struct_ops map, and variables have the C object's names and layouts, so qumun's
-// loader, its libbpf skeleton, and wrapper.c and hotpath.c work with it as they did with the C one.
+// loader, its libbpf skeleton, and wrapper.c and hotpath.c work with it as they did with the C one. Only the values of
+// cpu_ctx_stor and task_ctx_stor, which userspace does not read, differ: tinybpf has no kernel pointers in map values,
+// so the cache domains enable_sibling_cpu records are bitmaps, not bpf_cpumasks.
 //
 // Copyright (c) Ian Chen <ychen.desl@gmail.com>; based on scx_rustland_core, copyright (c) Andrea Righi
 // <andrea.righi@linux.dev>. This software may be used and distributed according to the terms of the GNU General
@@ -36,7 +38,6 @@ const (
 
 	nsecPerSec           = 1000000000
 	nsecPerMsec          = 1000000
-	clockBoottime        = 7
 	userschedTimerNs     = nsecPerSec / 10
 	userschedPreemptNs   = nsecPerMsec
 	maxWakeupFreq        = 64
@@ -344,13 +345,18 @@ type bpfCoreSchedExtEntity struct {
 	DsqVtime uint64
 }
 
+// bpfCoreCpumask is struct cpumask, which the scheduler passes to kfuncs without reading it.
+type bpfCoreCpumask struct {
+	Bits [1]uint64
+}
+
 type bpfCoreTaskStruct struct {
 	Pid               int32
 	Tgid              int32
 	Flags             uint32
 	Comm              [taskCommLen]byte
 	NrCpusAllowed     int32
-	CpusPtr           unsafe.Pointer // const struct cpumask *
+	CpusPtr           *bpfCoreCpumask
 	MigrationDisabled uint16
 	Scx               bpfCoreSchedExtEntity
 	// RcuReadLockNesting exists only in a kernel built with CONFIG_PREEMPT_RCU; isMigrationDisabled checks for it.
@@ -368,10 +374,23 @@ type bpfCoreScxExitInfo struct {
 	Dump     unsafe.Pointer
 }
 
-// selectCPUAndArgs and dsqInsertVtimeArgs are struct scx_bpf_select_cpu_and_args and struct
-// scx_bpf_dsq_insert_vtime_args, which pack the scalar arguments of the kfuncs Linux 6.19 added for
-// scx_bpf_select_cpu_and and scx_bpf_dsq_insert_vtime. The bpfCore types name them for the checks that the kernel
-// has them.
+// bpfCoreScxBpfSelectCpuAndArgs and bpfCoreScxBpfDsqInsertVtimeArgs are the kernel's structs that pack the scalar
+// arguments of the kfuncs Linux 6.19 added for scx_bpf_select_cpu_and and scx_bpf_dsq_insert_vtime. They name the
+// types in the checks that the kernel has them and in the kfuncs' prototypes. The program fills in selectCPUAndArgs
+// and dsqInsertVtimeArgs, which it lays out itself: fields of a bpfCore struct are at the kernel's offsets.
+type bpfCoreScxBpfSelectCpuAndArgs struct {
+	PrevCpu   int32
+	WakeFlags uint64
+	Flags     uint64
+}
+
+type bpfCoreScxBpfDsqInsertVtimeArgs struct {
+	DsqId    uint64
+	Slice    uint64
+	Vtime    uint64
+	EnqFlags uint64
+}
+
 type selectCPUAndArgs struct {
 	PrevCPU   int32
 	WakeFlags uint64
@@ -385,19 +404,9 @@ type dsqInsertVtimeArgs struct {
 	EnqFlags uint64
 }
 
-type bpfCoreScxBpfSelectCpuAndArgs struct{ selectCPUAndArgs }
-
-type bpfCoreScxBpfDsqInsertVtimeArgs struct{ dsqInsertVtimeArgs }
-
-// Variables of the bpfCore types, whose addresses the type checks take.
-var (
-	selectCPUAndArgsType   bpfCoreScxBpfSelectCpuAndArgs
-	dsqInsertVtimeArgsType bpfCoreScxBpfDsqInsertVtimeArgs
-)
-
 // The scheduler's maps.
 var (
-	dispatch_latency = bpf.MapOf[uint32, uint64]{Type: bpf.MapTypeArray, MaxEntries: 64}
+	dispatch_latency = bpf.Map[uint32, uint64]{Type: bpf.MapTypeArray, MaxEntries: 64}
 
 	// queued carries tasks to the userspace scheduler.
 	queued = bpf.MapDef{Type: bpf.MapTypeRingbuf, MaxEntries: maxEnqueuedTasks * uint32(unsafe.Sizeof(queuedTaskCtx{}))}
@@ -407,35 +416,28 @@ var (
 
 	// priority_tasks holds the time slice of each priority task by pid, and priority_tasks_prio its level, 0-20:
 	// 0-9 preempt tasks of lower priority, 10-20 get a vruntime reduction.
-	priority_tasks      = bpf.MapOf[uint32, uint64]{Type: bpf.MapTypeHash, MaxEntries: maxEnqueuedTasks}
-	priority_tasks_prio = bpf.MapOf[uint32, uint32]{Type: bpf.MapTypeHash, MaxEntries: maxEnqueuedTasks}
+	priority_tasks      = bpf.Map[uint32, uint64]{Type: bpf.MapTypeHash, MaxEntries: maxEnqueuedTasks}
+	priority_tasks_prio = bpf.Map[uint32, uint32]{Type: bpf.MapTypeHash, MaxEntries: maxEnqueuedTasks}
 
 	// running_task holds the pid running on each CPU.
-	running_task = bpf.MapOf[int32, uint32]{Type: bpf.MapTypeHash, MaxEntries: maxCPUs}
+	running_task = bpf.Map[int32, uint32]{Type: bpf.MapTypeHash, MaxEntries: maxCPUs}
 
-	cpu_ctx_stor    = bpf.MapOf[uint32, cpuCtx]{Type: bpf.MapTypePerCPUArray, MaxEntries: 1}
-	task_ctx_stor   = bpf.MapOf[int32, taskCtx]{Type: bpf.MapTypeTaskStorage, MapFlags: bpf.FNoPrealloc}
-	usersched_timer = bpf.MapOf[uint32, userschedTimer]{Type: bpf.MapTypeArray, MaxEntries: 1}
+	cpu_ctx_stor    = bpf.Map[uint32, cpuCtx]{Type: bpf.MapTypePerCPUArray, MaxEntries: 1}
+	task_ctx_stor   = bpf.Map[int32, taskCtx]{Type: bpf.MapTypeTaskStorage, MapFlags: bpf.FNoPrealloc}
+	usersched_timer = bpf.Map[uint32, userschedTimer]{Type: bpf.MapTypeArray, MaxEntries: 1}
 )
 
-// bpfKptrBpfCpumask is struct bpf_cpumask, held as a referenced kernel pointer.
-type bpfKptrBpfCpumask struct{}
+// cpuBitmap is a set of CPUs.
+type cpuBitmap [maxCPUs / 64]uint64
 
-// bpfCoreBpfTimer is struct bpf_timer.
-type bpfCoreBpfTimer struct {
-	Opaque [2]uint64
-}
-
-// cpuCtx is struct cpu_ctx, the per-CPU context.
+// cpuCtx is the per-CPU context: the CPUs that share the CPU's L2 and L3 caches, which enable_sibling_cpu fills in.
 type cpuCtx struct {
-	L2Cpumask *bpfKptrBpfCpumask
-	L3Cpumask *bpfKptrBpfCpumask
+	L2CPUs cpuBitmap
+	L3CPUs cpuBitmap
 }
 
-// taskCtx is struct task_ctx, the per-task context.
+// taskCtx is the per-task context.
 type taskCtx struct {
-	L2Cpumask            *bpfKptrBpfCpumask
-	L3Cpumask            *bpfKptrBpfCpumask
 	StartTs              uint64 // when the task last started running
 	StopTs               uint64 // when the task last stopped running
 	ExecRuntime          uint64 // CPU time since the last sleep
@@ -448,75 +450,68 @@ type taskCtx struct {
 
 // userschedTimer is struct usersched_timer, the heartbeat that wakes the userspace scheduler.
 type userschedTimer struct {
-	Timer bpfCoreBpfTimer
+	Timer bpf.BpfTimer
 }
 
-// bpfIterNum is struct bpf_iter_num, the state of an open-coded loop over integers, C's bpf_for.
-type bpfIterNum struct {
-	Opaque [1]uint64
-}
-
-// The kernel version and per-CPU variables, which scx's common.bpf.h and percpu.bpf.h declare. libbpf sets
-// LINUX_KERNEL_VERSION itself; a __kconfig variable such as CONFIG_PREEMPT_RCU would make it read the kernel's
-// Kconfig, which kernels without /proc/config.gz or /boot/config-* (virtme-ng's, for one) fail to load the object
-// over, so isMigrationDisabled tests CONFIG_PREEMPT_RCU through a task_struct field instead.
+// The kernel version, which libbpf sets itself. A __kconfig variable such as CONFIG_PREEMPT_RCU would make it read the
+// kernel's Kconfig, which kernels without /proc/config.gz or /boot/config-* (virtme-ng's, for one) fail to load the
+// object over, so isMigrationDisabled tests CONFIG_PREEMPT_RCU through a task_struct field instead.
 //
 //go:extern LINUX_KERNEL_VERSION
 var LINUX_KERNEL_VERSION uint32
 
+// Per-CPU kernel variables, and the array of each CPU's offset to its copies of them. They are typeless kernel symbols,
+// whose addresses libbpf finds in /proc/kallsyms, so perCPUInt32 reads them by address: bpf_per_cpu_ptr takes only
+// symbols with a type in the kernel's BTF, which tinybpf does not declare.
+//
 //go:extern sd_llc_id
-var sd_llc_id int32
+var sd_llc_id byte
 
 //go:extern sched_core_priority
-var sched_core_priority int32
+var sched_core_priority byte
 
-// kfuncs.
+//go:extern __per_cpu_offset
+var __per_cpu_offset byte
+
+// kfuncs. The object's BTF has these prototypes, which the loader matches with the kernel's, so each has the types of
+// the kernel's declaration.
 func bpfKfuncScxBpfCreateDsq(dsqID uint64, node int32) int32
 func bpfKfuncScxBpfDsqNrQueued(dsqID uint64) int32
 func bpfKfuncScxBpfKickCpu(cpu int32, flags uint64)
-func bpfKfuncScxBpfPickIdleCpu(cpusAllowed unsafe.Pointer, flags uint64) int32
+func bpfKfuncScxBpfPickIdleCpu(cpusAllowed *bpfCoreCpumask, flags uint64) int32
 func bpfKfuncScxBpfTestAndClearCpuIdle(cpu int32) bool
-func bpfKfuncScxBpfGetIdleSmtmask() unsafe.Pointer
-func bpfKfuncScxBpfGetOnlineCpumask() unsafe.Pointer
-func bpfKfuncScxBpfPutCpumask(mask unsafe.Pointer)
-func bpfKfuncScxBpfSelectCpuDfl(p unsafe.Pointer, prevCPU int32, wakeFlags uint64, isIdle unsafe.Pointer) int32
-func bpfKfuncScxBpfTaskCpu(p unsafe.Pointer) int32
-func bpfKfuncScxBpfTaskRunning(p unsafe.Pointer) bool
+func bpfKfuncScxBpfGetIdleSmtmask() *bpfCoreCpumask
+func bpfKfuncScxBpfGetOnlineCpumask() *bpfCoreCpumask
+func bpfKfuncScxBpfPutCpumask(mask *bpfCoreCpumask)
+func bpfKfuncScxBpfSelectCpuDfl(p *bpfCoreTaskStruct, prevCPU int32, wakeFlags uint64, isIdle *bool) int32
+func bpfKfuncScxBpfTaskCpu(p *bpfCoreTaskStruct) int32
+func bpfKfuncScxBpfTaskRunning(p *bpfCoreTaskStruct) bool
 func bpfKfuncScxBpfDispatchNrSlots() uint32
 func bpfKfuncScxBpfDispatchCancel()
 func bpfKfuncScxBpfNrCpuIds() uint32
-func bpfKfuncScxBpfErrorBstr(fmt unsafe.Pointer, data unsafe.Pointer, size uint32)
+func bpfKfuncScxBpfErrorBstr(fmt *byte, data *uint64, size uint32)
 func bpfKfuncScxBpfNow() uint64
-func bpfKfuncBpfTaskFromPid(pid int32) unsafe.Pointer
-func bpfKfuncBpfTaskRelease(p unsafe.Pointer)
+func bpfKfuncBpfTaskFromPid(pid int32) *bpfCoreTaskStruct
+func bpfKfuncBpfTaskRelease(p *bpfCoreTaskStruct)
 func bpfKfuncBpfRcuReadLock()
 func bpfKfuncBpfRcuReadUnlock()
-func bpfKfuncBpfCpumaskCreate() unsafe.Pointer
-func bpfKfuncBpfCpumaskRelease(mask unsafe.Pointer)
-func bpfKfuncBpfCpumaskSetCpu(cpu uint32, mask unsafe.Pointer)
-func bpfKfuncBpfCpumaskTestCpu(cpu uint32, mask unsafe.Pointer) bool
-func bpfKfuncBpfCpumaskFirst(mask unsafe.Pointer) uint32
-func bpfKfuncBpfIterNumNew(it unsafe.Pointer, start, end int32) int32
-func bpfKfuncBpfIterNumNext(it unsafe.Pointer) unsafe.Pointer
-func bpfKfuncBpfIterNumDestroy(it unsafe.Pointer)
+func bpfKfuncBpfCpumaskTestCpu(cpu uint32, mask *bpfCoreCpumask) bool
+func bpfKfuncBpfCpumaskFirst(mask *bpfCoreCpumask) uint32
 
 // Versions of kfuncs that differ between kernels, as scx's compat.bpf.h declares them, each checked with
-// bpf.KsymExists before it is called.
-func bpfKfuncScxBpfDsqInsert___v2___compat(p unsafe.Pointer, dsqID, slice, enqFlags uint64) bool
-func bpfKfuncScxBpfDsqInsert___v1(p unsafe.Pointer, dsqID, slice, enqFlags uint64)
-func bpfKfuncScxBpfDispatch___compat(p unsafe.Pointer, dsqID, slice, enqFlags uint64)
-func bpfKfunc__scxBpfDsqInsertVtime(p unsafe.Pointer, args unsafe.Pointer) bool
-func bpfKfuncScxBpfDsqInsertVtime___compat(p unsafe.Pointer, dsqID, slice, vtime, enqFlags uint64)
-func bpfKfuncScxBpfDispatchVtime___compat(p unsafe.Pointer, dsqID, slice, vtime, enqFlags uint64)
+// bpf.KsymExists before it is called, the oldest too: the check makes a kfunc weak, and the object fails to load on a
+// kernel that lacks one that is not.
+func bpfKfuncScxBpfDsqInsert___v2___compat(p *bpfCoreTaskStruct, dsqID, slice, enqFlags uint64) bool
+func bpfKfuncScxBpfDsqInsert___v1(p *bpfCoreTaskStruct, dsqID, slice, enqFlags uint64)
+func bpfKfuncScxBpfDispatch___compat(p *bpfCoreTaskStruct, dsqID, slice, enqFlags uint64)
+func bpfKfunc__scxBpfDsqInsertVtime(p *bpfCoreTaskStruct, args *bpfCoreScxBpfDsqInsertVtimeArgs) bool
+func bpfKfuncScxBpfDsqInsertVtime___compat(p *bpfCoreTaskStruct, dsqID, slice, vtime, enqFlags uint64)
+func bpfKfuncScxBpfDispatchVtime___compat(p *bpfCoreTaskStruct, dsqID, slice, vtime, enqFlags uint64)
 func bpfKfuncScxBpfDsqMoveToLocal___v2(dsqID, enqFlags uint64) bool
 func bpfKfuncScxBpfDsqMoveToLocal___v1(dsqID uint64) bool
 func bpfKfuncScxBpfConsume___old(dsqID uint64) bool
-func bpfKfunc__scxBpfSelectCpuAnd(p unsafe.Pointer, cpusAllowed unsafe.Pointer, args unsafe.Pointer) int32
-func bpfKfuncScxBpfSelectCpuAnd___compat(p unsafe.Pointer, prevCPU int32, wakeFlags uint64, cpusAllowed unsafe.Pointer, flags uint64) int32
-
-// CO-RE existence checks.
-func bpfCoreFieldExists(field unsafe.Pointer) int32
-func bpfCoreTypeExists(typ unsafe.Pointer) int32
+func bpfKfunc__scxBpfSelectCpuAnd(p *bpfCoreTaskStruct, cpusAllowed *bpfCoreCpumask, args *bpfCoreScxBpfSelectCpuAndArgs) int32
+func bpfKfuncScxBpfSelectCpuAnd___compat(p *bpfCoreTaskStruct, prevCPU int32, wakeFlags uint64, cpusAllowed *bpfCoreCpumask, flags uint64) int32
 
 // --- scx library ---
 
@@ -556,35 +551,42 @@ func scxBpfError(f *[64]byte, args ...uint64) {
 	for i := 0; i < len(args) && i < len(data); i++ {
 		data[i] = args[i]
 	}
-	bpfKfuncScxBpfErrorBstr(unsafe.Pointer(f), unsafe.Pointer(&data), uint32(unsafe.Sizeof(data)))
+	bpfKfuncScxBpfErrorBstr(&f[0], &data[0], uint32(unsafe.Sizeof(data)))
 }
 
 // scxBpfDsqInsert inserts p into a DSQ, through the kfunc the kernel has.
 func scxBpfDsqInsert(p *bpfCoreTaskStruct, dsqID, slice, enqFlags uint64) bool {
 	if bpf.KsymExists(bpfKfuncScxBpfDsqInsert___v2___compat) {
-		return bpfKfuncScxBpfDsqInsert___v2___compat(unsafe.Pointer(p), dsqID, slice, enqFlags)
+		return bpfKfuncScxBpfDsqInsert___v2___compat(p, dsqID, slice, enqFlags)
 	}
 	if bpf.KsymExists(bpfKfuncScxBpfDsqInsert___v1) {
-		bpfKfuncScxBpfDsqInsert___v1(unsafe.Pointer(p), dsqID, slice, enqFlags)
+		bpfKfuncScxBpfDsqInsert___v1(p, dsqID, slice, enqFlags)
 		return true
 	}
-	bpfKfuncScxBpfDispatch___compat(unsafe.Pointer(p), dsqID, slice, enqFlags)
-	return true
+	if bpf.KsymExists(bpfKfuncScxBpfDispatch___compat) {
+		bpfKfuncScxBpfDispatch___compat(p, dsqID, slice, enqFlags)
+		return true
+	}
+	return false
 }
 
 // scxBpfDsqInsertVtime inserts p into a DSQ ordered by vtime, through the kfunc the kernel has.
 func scxBpfDsqInsertVtime(p *bpfCoreTaskStruct, dsqID, slice, vtime, enqFlags uint64) bool {
 	// The kfunc is weak, as compat.bpf.h declares it: the check for it, which the type check implies, makes it so.
-	if bpfCoreTypeExists(unsafe.Pointer(&dsqInsertVtimeArgsType)) != 0 && bpf.KsymExists(bpfKfunc__scxBpfDsqInsertVtime) {
+	if bpf.CoreTypeExists[bpfCoreScxBpfDsqInsertVtimeArgs]() != 0 && bpf.KsymExists(bpfKfunc__scxBpfDsqInsertVtime) {
 		args := dsqInsertVtimeArgs{DsqID: dsqID, Slice: slice, Vtime: vtime, EnqFlags: enqFlags}
-		return bpfKfunc__scxBpfDsqInsertVtime(unsafe.Pointer(p), unsafe.Pointer(&args))
+		kargs := (*bpfCoreScxBpfDsqInsertVtimeArgs)(unsafe.Pointer(&args)) // a variable, so TinyGo describes the type
+		return bpfKfunc__scxBpfDsqInsertVtime(p, kargs)
 	}
 	if bpf.KsymExists(bpfKfuncScxBpfDsqInsertVtime___compat) {
-		bpfKfuncScxBpfDsqInsertVtime___compat(unsafe.Pointer(p), dsqID, slice, vtime, enqFlags)
+		bpfKfuncScxBpfDsqInsertVtime___compat(p, dsqID, slice, vtime, enqFlags)
 		return true
 	}
-	bpfKfuncScxBpfDispatchVtime___compat(unsafe.Pointer(p), dsqID, slice, vtime, enqFlags)
-	return true
+	if bpf.KsymExists(bpfKfuncScxBpfDispatchVtime___compat) {
+		bpfKfuncScxBpfDispatchVtime___compat(p, dsqID, slice, vtime, enqFlags)
+		return true
+	}
+	return false
 }
 
 // scxBpfDsqMoveToLocal moves the first task of a DSQ to the current CPU's local DSQ.
@@ -595,22 +597,23 @@ func scxBpfDsqMoveToLocal(dsqID, enqFlags uint64) bool {
 	if bpf.KsymExists(bpfKfuncScxBpfDsqMoveToLocal___v1) {
 		return bpfKfuncScxBpfDsqMoveToLocal___v1(dsqID)
 	}
-	return bpfKfuncScxBpfConsume___old(dsqID)
+	return bpf.KsymExists(bpfKfuncScxBpfConsume___old) && bpfKfuncScxBpfConsume___old(dsqID)
 }
 
 // hasSelectCPUAnd reports whether the kernel has scx_bpf_select_cpu_and, __COMPAT_HAS_scx_bpf_select_cpu_and.
 func hasSelectCPUAnd() bool {
-	return bpfCoreTypeExists(unsafe.Pointer(&selectCPUAndArgsType)) != 0 ||
+	return bpf.CoreTypeExists[bpfCoreScxBpfSelectCpuAndArgs]() != 0 ||
 		bpf.KsymExists(bpfKfuncScxBpfSelectCpuAnd___compat)
 }
 
 // scxBpfSelectCPUAnd picks an idle CPU of cpusAllowed for p.
-func scxBpfSelectCPUAnd(p *bpfCoreTaskStruct, prevCPU int32, wakeFlags uint64, cpusAllowed unsafe.Pointer, flags uint64) int32 {
-	if bpfCoreTypeExists(unsafe.Pointer(&selectCPUAndArgsType)) != 0 && bpf.KsymExists(bpfKfunc__scxBpfSelectCpuAnd) {
+func scxBpfSelectCPUAnd(p *bpfCoreTaskStruct, prevCPU int32, wakeFlags uint64, cpusAllowed *bpfCoreCpumask, flags uint64) int32 {
+	if bpf.CoreTypeExists[bpfCoreScxBpfSelectCpuAndArgs]() != 0 && bpf.KsymExists(bpfKfunc__scxBpfSelectCpuAnd) {
 		args := selectCPUAndArgs{PrevCPU: prevCPU, WakeFlags: wakeFlags, Flags: flags}
-		return bpfKfunc__scxBpfSelectCpuAnd(unsafe.Pointer(p), cpusAllowed, unsafe.Pointer(&args))
+		kargs := (*bpfCoreScxBpfSelectCpuAndArgs)(unsafe.Pointer(&args)) // as scxBpfDsqInsertVtime's
+		return bpfKfunc__scxBpfSelectCpuAnd(p, cpusAllowed, kargs)
 	}
-	return bpfKfuncScxBpfSelectCpuAnd___compat(unsafe.Pointer(p), prevCPU, wakeFlags, cpusAllowed, flags)
+	return bpfKfuncScxBpfSelectCpuAnd___compat(p, prevCPU, wakeFlags, cpusAllowed, flags)
 }
 
 // scxBpfNow returns the current time, from the scheduler clock where the kernel has it.
@@ -628,12 +631,12 @@ func isEnqCPUSelected(enqFlags uint64) bool {
 
 // isMigrationDisabled reports whether p cannot migrate to another CPU, as scx's is_migration_disabled.
 func isMigrationDisabled(p *bpfCoreTaskStruct) bool {
-	if bpfCoreFieldExists(unsafe.Pointer(&p.MigrationDisabled)) == 0 {
+	if bpf.CoreFieldExists(unsafe.Pointer(&p.MigrationDisabled)) == 0 {
 		return false
 	}
 	if p.MigrationDisabled == 1 {
 		// CONFIG_PREEMPT_RCU, which adds task_struct's rcu_read_lock_nesting.
-		if bpfCoreFieldExists(unsafe.Pointer(&p.RcuReadLockNesting)) != 0 {
+		if bpf.CoreFieldExists(unsafe.Pointer(&p.RcuReadLockNesting)) != 0 {
 			return uintptr(bpf.GetCurrentTaskBtf()) != uintptr(unsafe.Pointer(p))
 		}
 		if LINUX_KERNEL_VERSION >= 6<<16|18<<8 {
@@ -644,28 +647,37 @@ func isMigrationDisabled(p *bpfCoreTaskStruct) bool {
 	return p.MigrationDisabled != 0
 }
 
-// cpuLLCID and cpuPriority return a CPU's last-level cache ID and core priority, from per-CPU kernel variables, as
-// percpu.bpf.h's DEFINE_PER_CPU_VAL_FUNC functions.
+// perCPUInt32 returns cpu's copy of the per-CPU int32 at the address sym, as C's *per_cpu_ptr(&sym, cpu).
+func perCPUInt32(sym uintptr, cpu int32) int32 {
+	if uint64(uint32(cpu)) >= nr_cpu_ids || !bpf.KsymExists(&__per_cpu_offset) {
+		return errEINVAL
+	}
+	var offset uint64
+	offsets := uintptr(unsafe.Pointer(&__per_cpu_offset))
+	if bpf.ProbeReadKernel(unsafe.Pointer(&offset), 8, unsafe.Pointer(offsets+uintptr(uint32(cpu))*8)) != 0 {
+		return errEINVAL
+	}
+	var v int32
+	if bpf.ProbeReadKernel(unsafe.Pointer(&v), 4, unsafe.Pointer(sym+uintptr(offset))) != 0 {
+		return errEINVAL
+	}
+	return v
+}
+
+// cpuLLCID and cpuPriority return a CPU's last-level cache ID and core priority, as percpu.bpf.h's
+// DEFINE_PER_CPU_VAL_FUNC functions.
 func cpuLLCID(cpu int32) int32 {
 	if !bpf.KsymExists(&sd_llc_id) {
 		return errENOENT
 	}
-	p := bpf.PerCPUPtr(unsafe.Pointer(&sd_llc_id), uint32(cpu))
-	if p == nil {
-		return errEINVAL
-	}
-	return *(*int32)(p)
+	return perCPUInt32(uintptr(unsafe.Pointer(&sd_llc_id)), cpu)
 }
 
 func cpuPriority(cpu int32) int32 {
 	if !bpf.KsymExists(&sched_core_priority) {
 		return errENOENT
 	}
-	p := bpf.PerCPUPtr(unsafe.Pointer(&sched_core_priority), uint32(cpu))
-	if p == nil {
-		return errEINVAL
-	}
-	return *(*int32)(p)
+	return perCPUInt32(uintptr(unsafe.Pointer(&sched_core_priority)), cpu)
 }
 
 func scaleByTaskWeight(p *bpfCoreTaskStruct, value uint64) uint64 {
@@ -709,7 +721,7 @@ func tryLookupCPUCtx(cpu int32) *cpuCtx {
 }
 
 func tryLookupTaskCtx(p *bpfCoreTaskStruct) *taskCtx {
-	tctx := (*taskCtx)(bpf.TaskStorageGet(unsafe.Pointer(&task_ctx_stor), unsafe.Pointer(p), nil, 0))
+	tctx := task_ctx_stor.TaskStorageGet(unsafe.Pointer(p), nil, 0)
 	if tctx == nil {
 		dbgTask("warning: failed to get task context for pid=%d (%s)\x00", p, 0)
 	}
@@ -758,12 +770,12 @@ func calcVtimeReduction(prio uint32, baseVtime uint64) uint64 {
 // priority; levels 10-20 get a vruntime reduction.
 func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, dispatchCounter *uint64) bool {
 	pid := uint32(p.Pid)
-	prioElem := (*uint64)(bpf.MapLookupElem(unsafe.Pointer(&priority_tasks), unsafe.Pointer(&pid)))
+	prioElem := priority_tasks.Lookup(&pid)
 	if prioElem == nil {
 		return false
 	}
 	taskPrio := uint32(0) // in priority_tasks without a level: the highest
-	if tp := (*uint32)(bpf.MapLookupElem(unsafe.Pointer(&priority_tasks_prio), unsafe.Pointer(&pid))); tp != nil {
+	if tp := priority_tasks_prio.Lookup(&pid); tp != nil {
 		taskPrio = *tp
 	}
 	prioSlice := *prioElem
@@ -801,7 +813,7 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 	} else {
 		// p takes the CPU over. Record it now rather than when p starts, so that a priority task that wakes in
 		// between looks for another CPU instead of preempting p's.
-		bpf.MapUpdateElem(unsafe.Pointer(&running_task), unsafe.Pointer(&cpu), unsafe.Pointer(&pid), bpf.Any)
+		running_task.Update(&cpu, &pid, bpf.Any)
 	}
 	scxBpfDsqInsert(p, __SCX_DSQ_LOCAL_ON|uint64(uint32(cpu)), prioSlice, flags)
 	atomic.AddUint64(dispatchCounter, 1)
@@ -811,10 +823,10 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 
 // priorityLevel returns pid's priority level, or defaultPriorityLevel for a task without one.
 func priorityLevel(pid uint32) uint32 {
-	if level := (*uint32)(bpf.MapLookupElem(unsafe.Pointer(&priority_tasks_prio), unsafe.Pointer(&pid))); level != nil {
+	if level := priority_tasks_prio.Lookup(&pid); level != nil {
 		return *level
 	}
-	if bpf.MapLookupElem(unsafe.Pointer(&priority_tasks), unsafe.Pointer(&pid)) != nil {
+	if priority_tasks.Lookup(&pid) != nil {
 		return 0
 	}
 	return defaultPriorityLevel
@@ -822,7 +834,7 @@ func priorityLevel(pid uint32) uint32 {
 
 // runningPriority returns the priority level of the task running on cpu.
 func runningPriority(cpu int32) uint32 {
-	pid := (*uint32)(bpf.MapLookupElem(unsafe.Pointer(&running_task), unsafe.Pointer(&cpu)))
+	pid := running_task.Lookup(&cpu)
 	if pid == nil {
 		return defaultPriorityLevel
 	}
@@ -838,14 +850,7 @@ func preemptibleCPU(p *bpfCoreTaskStruct, prevCPU int32, taskPrio uint32) int32 
 		return prevCPU
 	}
 	best, bestPrio := prevCPU, taskPrio
-	var it bpfIterNum
-	bpfKfuncBpfIterNumNew(unsafe.Pointer(&it), 0, int32(nr_cpu_ids))
-	for {
-		i := (*int32)(bpfKfuncBpfIterNumNext(unsafe.Pointer(&it)))
-		if i == nil {
-			break
-		}
-		cpu := *i
+	for cpu := range bpf.For(0, int32(nr_cpu_ids)) {
 		if !bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr) {
 			continue
 		}
@@ -856,7 +861,6 @@ func preemptibleCPU(p *bpfCoreTaskStruct, prevCPU int32, taskPrio uint32) int32 
 			}
 		}
 	}
-	bpfKfuncBpfIterNumDestroy(unsafe.Pointer(&it))
 	return best
 }
 
@@ -867,7 +871,7 @@ func preemptibleCPU(p *bpfCoreTaskStruct, prevCPU int32, taskPrio uint32) int32 
 // priorityRunLimitNs without a break the DSQs get their turn, so a priority task that never sleeps cannot starve them.
 func extendPriorityTask(prev *bpfCoreTaskStruct) bool {
 	pid := uint32(prev.Pid)
-	slice := (*uint64)(bpf.MapLookupElem(unsafe.Pointer(&priority_tasks), unsafe.Pointer(&pid)))
+	slice := priority_tasks.Lookup(&pid)
 	if slice == nil || priorityLevel(pid) >= 10 {
 		return false
 	}
@@ -932,7 +936,7 @@ func pickIdleCPU(p *bpfCoreTaskStruct, prevCPU int32, wakeFlags uint64) int32 {
 			return errEBUSY
 		}
 		var isIdle bool
-		cpu := bpfKfuncScxBpfSelectCpuDfl(unsafe.Pointer(p), prevCPU, wakeFlags, unsafe.Pointer(&isIdle))
+		cpu := bpfKfuncScxBpfSelectCpuDfl(p, prevCPU, wakeFlags, &isIdle)
 		if isIdle {
 			return cpu
 		}
@@ -958,17 +962,17 @@ func kickTaskCPU(p *bpfCoreTaskStruct, cpu int32) {
 func preemptLaterDeadline(task *dispatchedTaskCtx) {
 	cpu := task.CPU
 	atomic.AddUint64(&adaptive_requests, 1)
-	pid := (*uint32)(bpf.MapLookupElem(unsafe.Pointer(&running_task), unsafe.Pointer(&cpu)))
+	pid := running_task.Lookup(&cpu)
 	if pid == nil || int32(*pid) == task.Pid {
 		return
 	}
-	running := (*bpfCoreTaskStruct)(bpfKfuncBpfTaskFromPid(int32(*pid)))
+	running := bpfKfuncBpfTaskFromPid(int32(*pid))
 	if running == nil {
 		return
 	}
 	tctx := tryLookupTaskCtx(running)
 	switch {
-	case !bpfKfuncScxBpfTaskRunning(unsafe.Pointer(running)) || bpfKfuncScxBpfTaskCpu(unsafe.Pointer(running)) != cpu:
+	case !bpfKfuncScxBpfTaskRunning(running) || bpfKfuncScxBpfTaskCpu(running) != cpu:
 		atomic.AddUint64(&adaptive_no_running, 1)
 	case !timeBefore(task.Vtime, running.Scx.DsqVtime):
 		atomic.AddUint64(&adaptive_not_earlier, 1)
@@ -978,7 +982,7 @@ func preemptLaterDeadline(task *dispatchedTaskCtx) {
 		atomic.AddUint64(&adaptive_preempts, 1)
 		bpfKfuncScxBpfKickCpu(cpu, __SCX_KICK_PREEMPT)
 	}
-	bpfKfuncBpfTaskRelease(unsafe.Pointer(running))
+	bpfKfuncBpfTaskRelease(running)
 }
 
 // recordDispatchLatency counts the time p waited in userspace in a power-of-two bucket.
@@ -1000,7 +1004,7 @@ func recordDispatchLatency(p *bpfCoreTaskStruct) {
 		elapsed >>= 1
 		bucket++
 	}
-	if count := (*uint64)(bpf.MapLookupElem(unsafe.Pointer(&dispatch_latency), unsafe.Pointer(&bucket))); count != nil {
+	if count := dispatch_latency.Lookup(&bucket); count != nil {
 		atomic.AddUint64(count, 1)
 	}
 }
@@ -1011,12 +1015,12 @@ func dispatchTask(task *dispatchedTaskCtx) {
 	if adaptive_wakeup {
 		enqFlags &^= __SCX_ENQ_PREEMPT
 	}
-	p := (*bpfCoreTaskStruct)(bpfKfuncBpfTaskFromPid(task.Pid))
+	p := bpfKfuncBpfTaskFromPid(task.Pid)
 	if p == nil {
 		return // the task exited
 	}
 	recordDispatchLatency(p)
-	prevCPU := bpfKfuncScxBpfTaskCpu(unsafe.Pointer(p))
+	prevCPU := bpfKfuncScxBpfTaskCpu(p)
 
 	switch {
 	case task.CPU == rlCPUAny:
@@ -1032,8 +1036,8 @@ func dispatchTask(task *dispatchedTaskCtx) {
 			scxBpfDsqInsertVtime(p, cpuToDSQ(task.CPU), task.SliceNs, task.Vtime, enqFlags)
 			atomic.AddUint64(&nr_user_dispatches, 1)
 		} else {
-			curPid := task.Pid
-			if bpf.MapLookupElem(unsafe.Pointer(&priority_tasks), unsafe.Pointer(&curPid)) == nil {
+			curPid := uint32(task.Pid)
+			if priority_tasks.Lookup(&curPid) == nil {
 				scxBpfDsqInsertVtime(p, cpuToDSQ(task.CPU), task.SliceNs, task.Vtime, enqFlags)
 				atomic.AddUint64(&nr_user_dispatches, 1)
 			}
@@ -1049,7 +1053,7 @@ func dispatchTask(task *dispatchedTaskCtx) {
 		}
 		bpfKfuncScxBpfKickCpu(task.CPU, __SCX_KICK_IDLE)
 	}
-	bpfKfuncBpfTaskRelease(unsafe.Pointer(p))
+	bpfKfuncBpfTaskRelease(p)
 }
 
 // canDirectDispatch reports whether a task can go straight to cpu's DSQ.
@@ -1116,17 +1120,7 @@ func dispatchTaskKernelMode(p *bpfCoreTaskStruct, dsq uint64, cpu int32, enqFlag
 	atomic.AddUint64(&nr_kernel_dispatches, 1)
 }
 
-// selectCPUArgs are select_cpu's: (struct task_struct *p, s32 prev_cpu, u64 wake_flags).
-type selectCPUArgs struct {
-	P         *bpfCoreTaskStruct
-	PrevCPU   int32
-	_         int32
-	WakeFlags uint64
-}
-
-func goland_select_cpu(ctx unsafe.Pointer) int32 {
-	args := (*selectCPUArgs)(ctx)
-	p, prevCPU, wakeFlags := args.P, args.PrevCPU, args.WakeFlags
+func goland_select_cpu(ctx unsafe.Pointer, p *bpfCoreTaskStruct, prevCPU int32, wakeFlags uint64) int32 {
 	thisCPU := int32(bpf.GetSmpProcessorID())
 	thisAllowed := bpfKfuncBpfCpumaskTestCpu(uint32(thisCPU), p.CpusPtr)
 
@@ -1176,7 +1170,7 @@ func do_preempt(ctx unsafe.Pointer) int32 {
 func rs_select_cpu(ctx unsafe.Pointer) int32 {
 	input := (*taskCPUArg)(ctx)
 	cpu := input.CPU
-	p := (*bpfCoreTaskStruct)(bpfKfuncBpfTaskFromPid(input.Pid))
+	p := bpfKfuncBpfTaskFromPid(input.Pid)
 	if p == nil {
 		return errEINVAL
 	}
@@ -1184,7 +1178,7 @@ func rs_select_cpu(ctx unsafe.Pointer) int32 {
 	if cpu == int32(bpf.GetSmpProcessorID()) {
 		nrTasks := nr_running + nr_queued + nr_scheduled + 1
 		if nrTasks < nr_online_cpus && bpfKfuncScxBpfDsqNrQueued(uint64(cpu)) == 0 {
-			bpfKfuncBpfTaskRelease(unsafe.Pointer(p))
+			bpfKfuncBpfTaskRelease(p)
 			return cpu
 		}
 	}
@@ -1198,7 +1192,7 @@ func rs_select_cpu(ctx unsafe.Pointer) int32 {
 		cpu = pickIdleCPU(p, cpu, scxWakeTTWU)
 	}
 	bpfKfuncBpfRcuReadUnlock()
-	bpfKfuncBpfTaskRelease(unsafe.Pointer(p))
+	bpfKfuncBpfTaskRelease(p)
 	return cpu
 }
 
@@ -1230,7 +1224,7 @@ func schedCongested(p *bpfCoreTaskStruct) {
 
 // isQueuedWakeup reports whether p was enqueued as a remote wakeup, without ops.select_cpu.
 func isQueuedWakeup(p *bpfCoreTaskStruct, enqFlags uint64) bool {
-	return !isEnqCPUSelected(enqFlags) && !bpfKfuncScxBpfTaskRunning(unsafe.Pointer(p))
+	return !isEnqCPUSelected(enqFlags) && !bpfKfuncScxBpfTaskRunning(p)
 }
 
 // queueTaskToUserspace sends p to the userspace scheduler, or, when its queue is full, to the shared DSQ.
@@ -1256,7 +1250,7 @@ func queueTaskToUserspace(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64) 
 
 // enqueueTaskKernelMode schedules p in BPF, by deadline, in kernel mode.
 func enqueueTaskKernelMode(p *bpfCoreTaskStruct, enqFlags uint64) {
-	prevCPU := bpfKfuncScxBpfTaskCpu(unsafe.Pointer(p))
+	prevCPU := bpfKfuncScxBpfTaskCpu(p)
 
 	// Per-CPU kthreads, kswapd, and khugepaged run first on their CPUs, as stalling them can stall the system.
 	if (isKthread(p) && p.NrCpusAllowed == 1) || isKswapd(p) || isKhugepaged(p) {
@@ -1272,10 +1266,10 @@ func enqueueTaskKernelMode(p *bpfCoreTaskStruct, enqFlags uint64) {
 		return
 	}
 	// Dispatch to an idle CPU if ops.select_cpu was skipped.
-	if !isEnqCPUSelected(enqFlags) && !bpfKfuncScxBpfTaskRunning(unsafe.Pointer(p)) {
+	if !isEnqCPUSelected(enqFlags) && !bpfKfuncScxBpfTaskRunning(p) {
 		if cpu := pickIdleCPU(p, prevCPU, 0); cpu >= 0 {
 			dispatchTaskKernelMode(p, cpuToDSQ(cpu), cpu, enqFlags)
-			if prevCPU != cpu || !bpfKfuncScxBpfTaskRunning(unsafe.Pointer(p)) {
+			if prevCPU != cpu || !bpfKfuncScxBpfTaskRunning(p) {
 				bpfKfuncScxBpfKickCpu(cpu, __SCX_KICK_IDLE)
 			}
 			return
@@ -1296,7 +1290,7 @@ func enqueueUserschedTask(p *bpfCoreTaskStruct, enqFlags uint64) {
 		if usersched_loop_tid != 0 && uint32(p.Pid) == usersched_loop_tid && enqFlags&__SCX_ENQ_WAKEUP != 0 {
 			now := scxBpfNow()
 			last := usersched_last_preempt_at
-			cpu := bpfKfuncScxBpfTaskCpu(unsafe.Pointer(p))
+			cpu := bpfKfuncScxBpfTaskCpu(p)
 			if bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr) && now-last >= userschedPreemptNs &&
 				atomic.CompareAndSwapUint64(&usersched_last_preempt_at, last, now) {
 				scxBpfDsqInsert(p, __SCX_DSQ_LOCAL_ON|uint64(uint32(cpu)), default_slice, __SCX_ENQ_PREEMPT)
@@ -1308,16 +1302,8 @@ func enqueueUserschedTask(p *bpfCoreTaskStruct, enqFlags uint64) {
 	scxBpfDsqInsert(p, schedDSQ, default_slice, __SCX_ENQ_LAST)
 }
 
-// enqueueArgs are enqueue's and runnable's: (struct task_struct *p, u64 enq_flags).
-type enqueueArgs struct {
-	P        *bpfCoreTaskStruct
-	EnqFlags uint64
-}
-
-func goland_enqueue(ctx unsafe.Pointer) int32 {
-	args := (*enqueueArgs)(ctx)
-	p, enqFlags := args.P, args.EnqFlags
-	prevCPU := bpfKfuncScxBpfTaskCpu(unsafe.Pointer(p))
+func goland_enqueue(ctx unsafe.Pointer, p *bpfCoreTaskStruct, enqFlags uint64) int32 {
+	prevCPU := bpfKfuncScxBpfTaskCpu(p)
 	wakeup := isQueuedWakeup(p, enqFlags)
 
 	if kernel_mode {
@@ -1329,7 +1315,7 @@ func goland_enqueue(ctx unsafe.Pointer) int32 {
 		return 0
 	}
 	if (isKthread(p) && p.NrCpusAllowed == 1 && early_processing) || isKswapd(p) || isKhugepaged(p) {
-		cpu := bpfKfuncScxBpfTaskCpu(unsafe.Pointer(p))
+		cpu := bpfKfuncScxBpfTaskCpu(p)
 		scxBpfDsqInsertVtime(p, cpuToDSQ(cpu), default_slice, p.Scx.DsqVtime, enqFlags)
 		atomic.AddUint64(&nr_kernel_dispatches, 1)
 		return 0
@@ -1365,7 +1351,7 @@ func goland_enqueue(ctx unsafe.Pointer) int32 {
 
 // handleDispatchedTask dispatches one task of the dispatched user ring buffer. Its result is the C version's,
 // !!scx_bpf_dispatch_nr_slots(): 1, which stops the drain, while a dispatch slot is left.
-func handleDispatchedTask(dynptr, context unsafe.Pointer) int64 {
+func handleDispatchedTask(dynptr unsafe.Pointer) int64 {
 	task := (*dispatchedTaskCtx)(bpf.DynptrData(dynptr, 0, uint32(unsafe.Sizeof(dispatchedTaskCtx{}))))
 	if task == nil {
 		return 0
@@ -1380,17 +1366,7 @@ func handleDispatchedTask(dynptr, context unsafe.Pointer) int64 {
 // keepRunning reports whether p can keep running on its CPU from ops.dispatch, in kernel mode.
 func keepRunning(p *bpfCoreTaskStruct) bool { return isQueued(p) }
 
-// dispatchArgs are dispatch's: (s32 cpu, struct task_struct *prev).
-type dispatchArgs struct {
-	CPU  int32
-	_    int32
-	Prev *bpfCoreTaskStruct
-}
-
-func goland_dispatch(ctx unsafe.Pointer) int32 {
-	args := (*dispatchArgs)(ctx)
-	cpu, prev := args.CPU, args.Prev
-
+func goland_dispatch(ctx unsafe.Pointer, cpu int32, prev *bpfCoreTaskStruct) int32 {
 	if kernel_mode {
 		if prev != nil && keepRunning(prev) && extendPriorityTask(prev) {
 			return 0
@@ -1406,8 +1382,7 @@ func goland_dispatch(ctx unsafe.Pointer) int32 {
 	}
 
 	// Publish the userspace scheduler's decisions before scheduling more work for it.
-	if ret := bpf.UserRingbufDrain(unsafe.Pointer(&dispatched), bpf.Callback(handleDispatchedTask), nil,
-		bpf.RingbufNoWakeup); ret < 0 {
+	if ret := bpf.UserRingbufDrain(unsafe.Pointer(&dispatched), handleDispatchedTask, bpf.RingbufNoWakeup); ret < 0 {
 		dbgMsg("User ringbuf drain error: %d\x00", uint64(ret))
 	}
 
@@ -1432,8 +1407,7 @@ func goland_dispatch(ctx unsafe.Pointer) int32 {
 	return 0
 }
 
-func goland_runnable(ctx unsafe.Pointer) int32 {
-	p := (*enqueueArgs)(ctx).P
+func goland_runnable(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 	now := bpf.KtimeGetNs()
 	if !kernel_mode && isBelongUserschedTask(p) {
 		return 0
@@ -1464,16 +1438,10 @@ func goland_runnable(ctx unsafe.Pointer) int32 {
 	return 0
 }
 
-// taskArgs are the arguments of the operations that take only a task.
-type taskArgs struct {
-	P *bpfCoreTaskStruct
-}
-
-func goland_running(ctx unsafe.Pointer) int32 {
-	p := (*taskArgs)(ctx).P
-	cpu := bpfKfuncScxBpfTaskCpu(unsafe.Pointer(p))
+func goland_running(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
+	cpu := bpfKfuncScxBpfTaskCpu(p)
 	pid := uint32(p.Pid)
-	bpf.MapUpdateElem(unsafe.Pointer(&running_task), unsafe.Pointer(&cpu), unsafe.Pointer(&pid), bpf.Any)
+	running_task.Update(&cpu, &pid, bpf.Any)
 
 	if !kernel_mode && isBelongUserschedTask(p) {
 		usersched_last_run_at = scxBpfNow()
@@ -1493,14 +1461,7 @@ func goland_running(ctx unsafe.Pointer) int32 {
 	return 0
 }
 
-// stoppingArgs are stopping's: (struct task_struct *p, bool runnable).
-type stoppingArgs struct {
-	P        *bpfCoreTaskStruct
-	Runnable uint64
-}
-
-func goland_stopping(ctx unsafe.Pointer) int32 {
-	p := (*stoppingArgs)(ctx).P
+func goland_stopping(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 	now := scxBpfNow()
 
 	if !kernel_mode && isBelongUserschedTask(p) {
@@ -1509,7 +1470,7 @@ func goland_stopping(ctx unsafe.Pointer) int32 {
 		}
 		return 0
 	}
-	dbgTask("stop: pid=%d (%s) cpu=%ld\x00", p, uint64(bpfKfuncScxBpfTaskCpu(unsafe.Pointer(p))))
+	dbgTask("stop: pid=%d (%s) cpu=%ld\x00", p, uint64(bpfKfuncScxBpfTaskCpu(p)))
 	atomicDec(&nr_running)
 
 	tctx := tryLookupTaskCtx(p)
@@ -1527,8 +1488,7 @@ func goland_stopping(ctx unsafe.Pointer) int32 {
 	return 0
 }
 
-func goland_enable(ctx unsafe.Pointer) int32 {
-	p := (*taskArgs)(ctx).P
+func goland_enable(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 	if kernel_mode {
 		p.Scx.DsqVtime = vtime_now
 	} else {
@@ -1538,35 +1498,17 @@ func goland_enable(ctx unsafe.Pointer) int32 {
 	return 0
 }
 
-// replaceCpumask stores a new cpumask in *slot, releasing the one it held.
-func replaceCpumask(slot **bpfKptrBpfCpumask) int32 {
-	mask := bpfKfuncBpfCpumaskCreate()
-	if mask == nil {
+// goland_init_task creates the context of a new task.
+func goland_init_task(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
+	if task_ctx_stor.TaskStorageGet(unsafe.Pointer(p), nil, bpf.LocalStorageGetFCreate) == nil {
 		return errENOMEM
-	}
-	if old := bpf.KptrXchg(unsafe.Pointer(slot), mask); old != nil {
-		bpfKfuncBpfCpumaskRelease(old)
 	}
 	return 0
 }
 
-// goland_init_task creates the context of a new task; it may sleep.
-func goland_init_task(ctx unsafe.Pointer) int32 {
-	p := (*taskArgs)(ctx).P
-	tctx := (*taskCtx)(bpf.TaskStorageGet(unsafe.Pointer(&task_ctx_stor), unsafe.Pointer(p), nil,
-		bpf.LocalStorageGetFCreate))
-	if tctx == nil {
-		return errENOMEM
-	}
-	if err := replaceCpumask(&tctx.L2Cpumask); err != 0 {
-		return err
-	}
-	return replaceCpumask(&tctx.L3Cpumask)
-}
-
 // userschedTimerFn wakes the userspace scheduler when it has not run for a timer period, so an idle system does
 // not trip the sched_ext watchdog, and rearms the timer.
-func userschedTimerFn(m, key, timer unsafe.Pointer) int64 {
+func userschedTimerFn(_ *bpf.Map[uint32, userschedTimer], _ *uint32, t *userschedTimer) int32 {
 	if timeDelta(scxBpfNow(), usersched_last_run_at) >= userschedTimerNs {
 		bpfKfuncBpfRcuReadLock()
 		if p := bpfKfuncBpfTaskFromPid(int32(usersched_pid)); p != nil {
@@ -1576,7 +1518,7 @@ func userschedTimerFn(m, key, timer unsafe.Pointer) int64 {
 		}
 		bpfKfuncBpfRcuReadUnlock()
 	}
-	if bpf.TimerStart(timer, userschedTimerNs, 0) != 0 {
+	if t.Timer.Start(userschedTimerNs, 0) != 0 {
 		scxBpfError(&fmtStatsTimerArm)
 	}
 	return 0
@@ -1584,14 +1526,14 @@ func userschedTimerFn(m, key, timer unsafe.Pointer) int64 {
 
 func userschedTimerInit() int32 {
 	key := uint32(0)
-	t := (*userschedTimer)(bpf.MapLookupElem(unsafe.Pointer(&usersched_timer), unsafe.Pointer(&key)))
+	t := usersched_timer.Lookup(&key)
 	if t == nil {
 		scxBpfError(&fmtSchedTimerLookup)
 		return errESRCH
 	}
-	bpf.TimerInit(unsafe.Pointer(&t.Timer), unsafe.Pointer(&usersched_timer), clockBoottime)
-	bpf.TimerSetCallback(unsafe.Pointer(&t.Timer), bpf.Callback(userschedTimerFn))
-	err := int32(bpf.TimerStart(unsafe.Pointer(&t.Timer), userschedTimerNs, 0))
+	usersched_timer.TimerInit(&t.Timer, bpf.ClockBoottime)
+	usersched_timer.TimerSetCallback(&t.Timer, userschedTimerFn)
+	err := int32(t.Timer.Start(userschedTimerNs, 0))
 	if err != 0 {
 		scxBpfError(&fmtSchedTimerArm)
 	}
@@ -1602,18 +1544,11 @@ func userschedTimerInit() int32 {
 func getNrOnlineCPUs() uint64 {
 	online := bpfKfuncScxBpfGetOnlineCpumask()
 	cpus := uint64(0)
-	var it bpfIterNum
-	bpfKfuncBpfIterNumNew(unsafe.Pointer(&it), 0, int32(nr_cpu_ids))
-	for {
-		i := (*int32)(bpfKfuncBpfIterNumNext(unsafe.Pointer(&it)))
-		if i == nil {
-			break
-		}
-		if bpfKfuncBpfCpumaskTestCpu(uint32(*i), online) {
+	for cpu := range bpf.For(0, int32(nr_cpu_ids)) {
+		if bpfKfuncBpfCpumaskTestCpu(uint32(cpu), online) {
 			cpus++
 		}
 	}
-	bpfKfuncBpfIterNumDestroy(unsafe.Pointer(&it))
 	bpfKfuncScxBpfPutCpumask(online)
 	return cpus
 }
@@ -1622,28 +1557,17 @@ func getNrOnlineCPUs() uint64 {
 func dsqInit() int32 {
 	nr_online_cpus = getNrOnlineCPUs()
 
-	var it bpfIterNum
-	var err int32
-	bpfKfuncBpfIterNumNew(unsafe.Pointer(&it), 0, int32(nr_cpu_ids))
-	for {
-		cpu := (*int32)(bpfKfuncBpfIterNumNext(unsafe.Pointer(&it)))
-		if cpu == nil {
-			break
-		}
-		if err = bpfKfuncScxBpfCreateDsq(cpuToDSQ(*cpu), -1); err != 0 {
-			scxBpfError(&fmtCreatePcpuDSQ, uint64(*cpu), uint64(err))
-			break
+	for cpu := range bpf.For(0, int32(nr_cpu_ids)) {
+		if err := bpfKfuncScxBpfCreateDsq(cpuToDSQ(cpu), -1); err != 0 {
+			scxBpfError(&fmtCreatePcpuDSQ, uint64(cpu), uint64(err))
+			return err
 		}
 	}
-	bpfKfuncBpfIterNumDestroy(unsafe.Pointer(&it))
-	if err != 0 {
-		return err
-	}
-	if err = bpfKfuncScxBpfCreateDsq(sharedDSQ, -1); err != 0 {
+	if err := bpfKfuncScxBpfCreateDsq(sharedDSQ, -1); err != 0 {
 		scxBpfError(&fmtCreateSharedDSQ, uint64(err))
 		return err
 	}
-	if err = bpfKfuncScxBpfCreateDsq(schedDSQ, -1); err != 0 {
+	if err := bpfKfuncScxBpfCreateDsq(schedDSQ, -1); err != 0 {
 		scxBpfError(&fmtCreateSchedulerDSQ, uint64(err))
 		return err
 	}
@@ -1659,31 +1583,22 @@ func enable_sibling_cpu(ctx unsafe.Pointer) int32 {
 	if cctx == nil {
 		return errENOENT
 	}
-	var slot **bpfKptrBpfCpumask
+	cpu := uint32(input.SiblingCPUID)
+	if cpu >= maxCPUs {
+		return errEINVAL
+	}
 	switch input.LvlID {
 	case 2:
-		slot = &cctx.L2Cpumask
+		atomic.OrUint64(&cctx.L2CPUs[cpu/64], 1<<(cpu%64))
 	case 3:
-		slot = &cctx.L3Cpumask
+		atomic.OrUint64(&cctx.L3CPUs[cpu/64], 1<<(cpu%64))
 	default:
 		return errEINVAL
 	}
-	if *slot == nil {
-		if err := replaceCpumask(slot); err != 0 {
-			return err
-		}
-	}
-	bpfKfuncBpfRcuReadLock()
-	if mask := *slot; mask != nil {
-		bpfKfuncBpfCpumaskSetCpu(uint32(input.SiblingCPUID), unsafe.Pointer(mask))
-	}
-	bpfKfuncBpfRcuReadUnlock()
 	return 0
 }
 
-// goland_init initializes the scheduler; it sleeps, creating DSQs.
-//
-//go:section struct_ops.s
+// goland_init initializes the scheduler. It sleeps, creating DSQs, so tinybpf.json puts it in struct_ops.s.
 func goland_init(ctx unsafe.Pointer) int32 {
 	nr_cpu_ids = uint64(bpfKfuncScxBpfNrCpuIds())
 	if err := dsqInit(); err != 0 {
@@ -1697,25 +1612,19 @@ func goland_init(ctx unsafe.Pointer) int32 {
 }
 
 // goland_exit_task forgets a task's priority.
-func goland_exit_task(ctx unsafe.Pointer) int32 {
-	pid := uint32((*taskArgs)(ctx).P.Pid)
-	bpf.MapDeleteElem(unsafe.Pointer(&priority_tasks), unsafe.Pointer(&pid))
-	bpf.MapDeleteElem(unsafe.Pointer(&priority_tasks_prio), unsafe.Pointer(&pid))
+func goland_exit_task(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
+	pid := uint32(p.Pid)
+	priority_tasks.Delete(&pid)
+	priority_tasks_prio.Delete(&pid)
 	return 0
 }
 
-// exitArgs are exit's: (struct scx_exit_info *ei).
-type exitArgs struct {
-	Ei *bpfCoreScxExitInfo
-}
-
 // goland_exit records why the scheduler exited, UEI_RECORD.
-func goland_exit(ctx unsafe.Pointer) int32 {
-	ei := (*exitArgs)(ctx).Ei
+func goland_exit(ctx unsafe.Pointer, ei *bpfCoreScxExitInfo) int32 {
 	bpf.ProbeReadKernelStr(unsafe.Pointer(&uei.Reason), uint32(len(uei.Reason)), ei.Reason)
 	bpf.ProbeReadKernelStr(unsafe.Pointer(&uei.Msg), uint32(len(uei.Msg)), ei.Msg)
 	bpf.ProbeReadKernelStr(unsafe.Pointer(&uei_dump), uei_dump_len, ei.Dump)
-	if bpfCoreFieldExists(unsafe.Pointer(&ei.ExitCode)) != 0 {
+	if bpf.CoreFieldExists(unsafe.Pointer(&ei.ExitCode)) != 0 {
 		uei.ExitCode = ei.ExitCode
 	}
 	// A compare-and-swap for its memory barrier.
@@ -1723,29 +1632,20 @@ func goland_exit(ctx unsafe.Pointer) int32 {
 	return 0
 }
 
-// updateIdleArgs are update_idle's: (s32 cpu, bool idle).
-type updateIdleArgs struct {
-	CPU  int32
-	_    int32
-	Idle uint8
-}
-
 // goland_update_idle wakes the userspace scheduler when a CPU goes idle while it has tasks to schedule.
-func goland_update_idle(ctx unsafe.Pointer) int32 {
-	args := (*updateIdleArgs)(ctx)
-	if kernel_mode || args.Idle == 0 {
+func goland_update_idle(ctx unsafe.Pointer, cpu int32, idle bool) int32 {
+	if kernel_mode || !idle {
 		return 0
 	}
 	if nr_queued != 0 || nr_scheduled != 0 {
 		setUserschedNeeded()
-		bpfKfuncScxBpfKickCpu(args.CPU, 0)
+		bpfKfuncScxBpfKickCpu(cpu, 0)
 	}
 	return 0
 }
 
 // goland_tick preempts a task that has run for longer than the watchdog threshold.
-func goland_tick(ctx unsafe.Pointer) int32 {
-	p := (*taskArgs)(ctx).P
+func goland_tick(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 	if !max_time_watchdog || (!kernel_mode && isBelongUserschedTask(p)) {
 		return 0
 	}
@@ -1762,19 +1662,19 @@ func goland_tick(ctx unsafe.Pointer) int32 {
 
 // bpfCoreSchedExtOps is struct sched_ext_ops, with the members the scheduler sets.
 type bpfCoreSchedExtOps struct {
-	SelectCpu        func(ctx unsafe.Pointer) int32
-	Enqueue          func(ctx unsafe.Pointer) int32
-	Dispatch         func(ctx unsafe.Pointer) int32
-	Tick             func(ctx unsafe.Pointer) int32
-	UpdateIdle       func(ctx unsafe.Pointer) int32
-	Runnable         func(ctx unsafe.Pointer) int32
-	Running          func(ctx unsafe.Pointer) int32
-	Stopping         func(ctx unsafe.Pointer) int32
-	Enable           func(ctx unsafe.Pointer) int32
-	InitTask         func(ctx unsafe.Pointer) int32
-	ExitTask         func(ctx unsafe.Pointer) int32
+	SelectCpu        func(ctx unsafe.Pointer, p *bpfCoreTaskStruct, prevCPU int32, wakeFlags uint64) int32
+	Enqueue          func(ctx unsafe.Pointer, p *bpfCoreTaskStruct, enqFlags uint64) int32
+	Dispatch         func(ctx unsafe.Pointer, cpu int32, prev *bpfCoreTaskStruct) int32
+	Tick             func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
+	UpdateIdle       func(ctx unsafe.Pointer, cpu int32, idle bool) int32
+	Runnable         func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
+	Running          func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
+	Stopping         func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
+	Enable           func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
+	InitTask         func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
+	ExitTask         func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
 	Init             func(ctx unsafe.Pointer) int32
-	Exit             func(ctx unsafe.Pointer) int32
+	Exit             func(ctx unsafe.Pointer, ei *bpfCoreScxExitInfo) int32
 	TimeoutMs        uint32
 	DispatchMaxBatch uint32
 	Flags            uint64

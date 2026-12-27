@@ -30,14 +30,12 @@ LIBBPF_DESTDIR = $(abspath ./$(OUTPUT))
 
 
 # The BPF scheduler is written in Go (ebpf/main.go) and built with tinybpf, which runs TinyGo and LLVM's
-# llvm-link, opt, and llc; see ebpf/tinybpf.json. KERNEL_BTF overrides the sched_ext kernel BTF its kfunc prototypes
-# come from, ebpf/sched_ext.btf.
+# llvm-link, opt, and llc; see ebpf/tinybpf.json.
 BPF_OBJ = ebpf/main.bpf.o
-BPF_SRC = ebpf/main.go ebpf/go.mod ebpf/go.sum ebpf/tinybpf.json ebpf/sched_ext.btf
+BPF_SRC = ebpf/main.go ebpf/go.mod ebpf/go.sum ebpf/tinybpf.json
 LLVM_DIR ?= $(firstword $(wildcard /usr/lib/llvm-22/bin /usr/lib/llvm-23/bin /usr/local/opt/llvm/bin))
 TINYGO ?= tinygo
-KERNEL_BTF ?=
-TINYBPF_FLAGS = --tinygo "$(shell command -v $(TINYGO))" $(if $(KERNEL_BTF),--kernel-btf "$(abspath $(KERNEL_BTF))")
+TINYBPF_FLAGS = --tinygo "$(shell command -v $(TINYGO))"
 
 BASEDIR = $(abspath .)
 OUTPUT = output
@@ -64,17 +62,21 @@ test-hotpath: build
 bench-select-cpu:
 	$(CGOFLAG) go test -v -ldflags="$(GO_LDFLAGS)" ./goland_core -run='^$$' -bench=BenchmarkSelectCPU -benchmem -count=5
 
-test: build
-	@echo "Running scheduler test..."
-	@chmod +x scripts/test_scheduler.sh
-	@vng -r v6.12.2 -- bash scripts/test_scheduler.sh
+# The kernel make test boots, which vng downloads from Ubuntu's mainline archive. The archive drops point releases, so
+# this is a base release.
+KERNEL_VERSION ?= 6.12
 
-# Checks kernel mode's treatment of priority tasks in a guest without idle CPUs. VNG_KERNEL is the kernel to boot.
-VNG_KERNEL ?= v6.12.2
+test: build
+	@echo "Running scheduler test on $(KERNEL_VERSION)..."
+	@chmod +x scripts/test_scheduler.sh
+	@vng -r v$(KERNEL_VERSION) -- bash scripts/test_scheduler.sh
+
+# Checks kernel mode's treatment of priority tasks in a guest without idle CPUs. -a, as Go does not track changes to
+# libwrapper.a, which holds the BPF object.
 .PHONY: test-priority
 test-priority: build
-	$(CGOFLAG) go test -c -o priority.test -ldflags="$(GO_LDFLAGS)" ./goland_core
-	vng -r $(VNG_KERNEL) --cpus 4 --user root -- \
+	$(CGOFLAG) go test -a -c -o priority.test -ldflags="$(GO_LDFLAGS)" ./goland_core
+	@vng -r v$(KERNEL_VERSION) --cpus 4 --user root -- \
 		env QUMUN_KERNEL_TEST_OBJ=$(BASEDIR)/ebpf/main.bpf.o ./priority.test -test.v -test.run TestPriorityKernelMode
 
 .PHONY: libbpf-uapi
@@ -107,11 +109,6 @@ $(BPF_OBJ): $(BPF_SRC)
 
 .PHONY: bpf
 bpf: $(BPF_OBJ)
-
-# Regenerate ebpf/sched_ext.btf from the scx submodule's vmlinux.h, after adding a kfunc or updating scx.
-.PHONY: sched-ext-btf
-sched-ext-btf:
-	./scripts/gen_sched_ext_btf.sh
 
 wrapper:
 	bpftool gen skeleton ebpf/main.bpf.o > main.skeleton.h
