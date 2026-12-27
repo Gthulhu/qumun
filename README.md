@@ -45,7 +45,7 @@ The scheduling policy is based on virtual runtime:
 ## Building
 
 The BPF half of the scheduler is written in Go, in `ebpf/main.go`, and compiled to a BPF object with
-[tinybpf](https://github.com/Gthulhu/tinybpf), which `ebpf/go.mod` pins and `go tool tinybpf` runs.
+[tinybpf](https://github.com/kyleseneker/tinybpf), which `ebpf/go.mod` pins and `go tool tinybpf` runs.
 
 Prerequisites:
 - Go 1.26 (TinyGo 0.44 supports Go up to 1.26)
@@ -82,10 +82,9 @@ make build
 This compiles the BPF program (`make bpf` alone builds `ebpf/main.bpf.o`), builds libbpf, generates the skeleton,
 and builds the Go application.
 
-tinybpf copies the prototypes of the sched_ext kfuncs the BPF program calls from `ebpf/sched_ext.btf`, which
-`make sched-ext-btf` regenerates from the scx submodule's `vmlinux.h` after a kfunc is added to `ebpf/main.go` and
-`ebpf/tools/kfuncs.bpf.c`. To build against another kernel's BTF, such as the running one's, pass
-`KERNEL_BTF=/sys/kernel/btf/vmlinux`.
+The build reads no kernel BTF. tinybpf gives each sched_ext kfunc the prototype of its Go declaration in
+`ebpf/main.go`, and the loader matches it with the running kernel's, so declare a new kfunc with the types of the
+kernel's prototype, such as `*bpfCoreTaskStruct` for `struct task_struct *`, not `unsafe.Pointer`.
 
 The opt-in loop-preemption experiment registers `usersched_loop_tid` through
 `SetUserSchedLoopTid` after pinning the Go loop. Only wakeup enqueues for that TID

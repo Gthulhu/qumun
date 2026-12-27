@@ -30,14 +30,12 @@ LIBBPF_DESTDIR = $(abspath ./$(OUTPUT))
 
 
 # The BPF scheduler is written in Go (ebpf/main.go) and built with tinybpf, which runs TinyGo and LLVM's
-# llvm-link, opt, and llc; see ebpf/tinybpf.json. KERNEL_BTF overrides the sched_ext kernel BTF its kfunc prototypes
-# come from, ebpf/sched_ext.btf.
+# llvm-link, opt, and llc; see ebpf/tinybpf.json.
 BPF_OBJ = ebpf/main.bpf.o
-BPF_SRC = ebpf/main.go ebpf/go.mod ebpf/go.sum ebpf/tinybpf.json ebpf/sched_ext.btf
+BPF_SRC = ebpf/main.go ebpf/go.mod ebpf/go.sum ebpf/tinybpf.json
 LLVM_DIR ?= $(firstword $(wildcard /usr/lib/llvm-22/bin /usr/lib/llvm-23/bin /usr/local/opt/llvm/bin))
 TINYGO ?= tinygo
-KERNEL_BTF ?=
-TINYBPF_FLAGS = --tinygo "$(shell command -v $(TINYGO))" $(if $(KERNEL_BTF),--kernel-btf "$(abspath $(KERNEL_BTF))")
+TINYBPF_FLAGS = --tinygo "$(shell command -v $(TINYGO))"
 
 BASEDIR = $(abspath .)
 OUTPUT = output
@@ -64,10 +62,14 @@ test-hotpath: build
 bench-select-cpu:
 	$(CGOFLAG) go test -v -ldflags="$(GO_LDFLAGS)" ./goland_core -run='^$$' -bench=BenchmarkSelectCPU -benchmem -count=5
 
+# The kernel make test boots, which vng downloads from Ubuntu's mainline archive. The archive drops point releases, so
+# this is a base release.
+KERNEL_VERSION ?= 6.12
+
 test: build
-	@echo "Running scheduler test..."
+	@echo "Running scheduler test on $(KERNEL_VERSION)..."
 	@chmod +x scripts/test_scheduler.sh
-	@vng -r v6.12.2 -- bash scripts/test_scheduler.sh
+	@vng -r v$(KERNEL_VERSION) -- bash scripts/test_scheduler.sh
 
 .PHONY: libbpf-uapi
 libbpf-uapi: $(LIBBPF_SRC)
@@ -99,11 +101,6 @@ $(BPF_OBJ): $(BPF_SRC)
 
 .PHONY: bpf
 bpf: $(BPF_OBJ)
-
-# Regenerate ebpf/sched_ext.btf from the scx submodule's vmlinux.h, after adding a kfunc or updating scx.
-.PHONY: sched-ext-btf
-sched-ext-btf:
-	./scripts/gen_sched_ext_btf.sh
 
 wrapper:
 	bpftool gen skeleton ebpf/main.bpf.o > main.skeleton.h

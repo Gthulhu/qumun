@@ -45,6 +45,16 @@ struct user_exit_info {
 	char	reason[UEI_REASON_LEN];
 	char	msg[UEI_MSG_LEN];
 };
+
+/*
+ * The skeleton names the BPF object's variables' types as its BTF does, which
+ * tinybpf writes with their Go names.
+ */
+typedef u8 byte;
+typedef u32 uint32;
+typedef u64 uint64;
+typedef struct user_exit_info userExitInfo;
+
 #include "main.skeleton.h"
 
 extern struct main_bpf *global_obj;
