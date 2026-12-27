@@ -32,6 +32,7 @@ type Sched struct {
 	dispatchRing  unsafe.Pointer
 	queue         chan []byte // The map containing tasks that are queued to user space from the kernel.
 	directQueue   bool
+	kernelMode    bool
 	queuedRing    unsafe.Pointer
 	queuedErr     error
 	queuedNext    models.QueuedTask
@@ -112,6 +113,10 @@ func (s *Sched) Start() {
 		} else if m.Name() == "main_bpf.rodata" {
 			s.rodata = &RodataMap{m}
 		} else if m.Name() == "queued" {
+			if s.kernelMode {
+				// The BPF side never queues a task, so do not start the thread that polls for them.
+				continue
+			}
 			if s.directQueue {
 				s.queuedRing, err = openQueuedRing(m.FileDescriptor())
 				if err != nil {
