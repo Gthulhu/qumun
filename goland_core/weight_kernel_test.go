@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package core_test
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	cgroupRoot = "/sys/fs/cgroup"
+	periodEnv  = "QUMUN_KERNEL_TEST_PERIODS"
+)
+
+// TestMain runs a periodic task instead of the tests in the processes that startPeriodic starts.
+func TestMain(m *testing.M) {
+	if n, err := strconv.Atoi(os.Getenv(periodEnv)); err == nil {
+		runPeriodic(n)
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// TestCgroupWeightKernelMode checks that kernel mode divides the CPUs by cgroup v2 cpu.weight when all are busy. As
+// TestPriorityKernelMode, it attaches the scheduler and needs QUMUN_KERNEL_TEST_OBJ: "make test-weight" runs it in a
+// virtme-ng guest.
+func TestCgroupWeightKernelMode(t *testing.T) {
+	obj := os.Getenv("QUMUN_KERNEL_TEST_OBJ")
+	if obj == "" {
+		t.Skip("QUMUN_KERNEL_TEST_OBJ is not set")
+	}
+	cpus := runtime.NumCPU()
+	if cpus < 2 {
+		t.Skipf("needs 2 CPUs, have %d", cpus)
+	}
+	enableCPU(t, cgroupRoot)
+	early := newCgroup(t, cgroupRoot, "early", 300) // before the scheduler starts, which must learn of it too
+	early.spin(cpus)
+
+	s := attachKernelMode(t, obj)
+	defer s.Close()
+
+	const window = 4 * time.Second
+	run := func(name string, body func(t *testing.T)) {
+		t.Run(name, func(t *testing.T) {
+			body(t)
+			checkAttached(t, s)
+		})
+	}
+
+	run("default weights are equal", func(t *testing.T) {
+		early.setWeight(100)
+		other := newCgroup(t, cgroupRoot, "other", 0)
+		other.spin(cpus)
+		wantRatio(t, usage(window, early, other), 1, 1)
+	})
+
+	run("proportional to weight", func(t *testing.T) {
+		early.setWeight(300)
+		light := newCgroup(t, cgroupRoot, "light", 100)
+		light.spin(cpus)
+		wantRatio(t, usage(window, early, light), 3, 1)
+	})
+
+	run("independent of the number of tasks", func(t *testing.T) {
+		early.setWeight(200)
+		many := newCgroup(t, cgroupRoot, "many", 100)
+		many.spin(6 * cpus)
+		wantRatio(t, usage(window, early, many), 2, 1)
+	})
+	early.kill()
+
+	run("hierarchical", func(t *testing.T) {
+		pod := newCgroup(t, cgroupRoot, "pod", 200)
+		enableCPU(t, pod.path)
+		heavy, light := newCgroup(t, pod.path, "heavy", 300), newCgroup(t, pod.path, "light", 100)
+		peer := newCgroup(t, cgroupRoot, "peer", 200)
+		for _, c := range []*cgroup{heavy, light, peer} {
+			c.spin(cpus)
+		}
+		wantRatio(t, usage(window, heavy, light, peer), 3, 1, 4)
+	})
+
+	run("follows changes", func(t *testing.T) {
+		a, b := newCgroup(t, cgroupRoot, "a", 100), newCgroup(t, cgroupRoot, "b", 300)
+		a.spin(cpus)
+		b.spin(cpus)
+		time.Sleep(time.Second)
+		a.setWeight(900)
+		wantRatio(t, usage(window, a, b), 3, 1)
+
+		// Tasks that move take the weight of where they are: b is left empty.
+		c := newCgroup(t, cgroupRoot, "c", 450)
+		c.takeProcs(b)
+		wantRatio(t, usage(window, a, c), 2, 1)
+	})
+
+	run("a task that needs less than its share gets it", func(t *testing.T) {
+		batch, server := newCgroup(t, cgroupRoot, "batch", 100), newCgroup(t, cgroupRoot, "server", 1000)
+		batch.spin(4 * cpus)
+		late, err := startPeriodic(server, 300)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%d of 300 periods of 10 ms with 3 ms of work ended after more than 20 ms", late)
+		if late > 15 {
+			t.Error("too many")
+		}
+	})
+
+	run("the lightest tasks do not starve", func(t *testing.T) {
+		light, heavy := newCgroup(t, cgroupRoot, "light", 1), newCgroup(t, cgroupRoot, "heavy", 100)
+		light.spin(48)
+		heavy.spin(2 * cpus)
+		heavy.setWeight(10000) // only now, as this test then has little weight too
+		time.Sleep(time.Second)
+		before := light.taskTimes()
+		time.Sleep(7 * time.Second) // more than the 5 s after which the kernel ejects a scheduler that starves a task
+		idle := 0
+		for i, after := range light.taskTimes() {
+			if after == before[i] {
+				idle++
+			}
+		}
+		if idle != 0 {
+			t.Errorf("%d of 48 tasks of weight 1 did not run for 7 s", idle)
+		}
+	})
+
+	run("policy comes before weight", func(t *testing.T) {
+		light, heavy := newCgroup(t, cgroupRoot, "light", 10), newCgroup(t, cgroupRoot, "heavy", 1000)
+		light.spin(1)
+		heavy.spin(2 * cpus)
+		pid := uint32(light.procs[0].Pid)
+		without := usage(window, light)[0]
+		if err := s.UpdatePriorityTaskWithPrio(pid, uint64(5*time.Millisecond), 1); err != nil {
+			t.Fatal(err)
+		}
+		defer s.RemovePriorityTask(pid)
+		with := usage(window, light)[0]
+		t.Logf("%v without a policy, %v with level 1, in %v", without, with, window)
+		if with < window/4 || with < 3*without {
+			t.Error("a task with priority level 1 in a light cgroup got too little")
+		}
+	})
+}
+
+// cgroup is a cgroup with processes that the test removes at its end.
+type cgroup struct {
+	t     *testing.T
+	path  string
+	procs []*os.Process
+}
+
+// newCgroup makes a cgroup, with the default weight if weight is 0.
+func newCgroup(t *testing.T, parent, name string, weight int) *cgroup {
+	t.Helper()
+	c := &cgroup{t: t, path: filepath.Join(parent, "qumun-"+name)}
+	if err := os.Mkdir(c.path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		c.kill()
+		if err := unix.Rmdir(c.path); err != nil {
+			t.Errorf("remove %s: %v", c.path, err)
+		}
+	})
+	if weight != 0 {
+		c.setWeight(weight)
+	}
+	return c
+}
+
+func enableCPU(t *testing.T, path string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(path, "cgroup.subtree_control"), []byte("+cpu"), 0); err != nil {
+		t.Skipf("no cpu controller of cgroup v2: %v", err)
+	}
+}
+
+func (c *cgroup) setWeight(weight int) {
+	c.t.Helper()
+	if err := os.WriteFile(filepath.Join(c.path, "cpu.weight"), []byte(strconv.Itoa(weight)), 0); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// takeProcs moves the processes of from to c.
+func (c *cgroup) takeProcs(from *cgroup) {
+	c.t.Helper()
+	for _, p := range from.procs {
+		if err := os.WriteFile(filepath.Join(c.path, "cgroup.procs"), []byte(strconv.Itoa(p.Pid)), 0); err != nil {
+			c.t.Fatal(err)
+		}
+	}
+	c.procs, from.procs = append(c.procs, from.procs...), nil
+}
+
+// start starts cmd in c.
+func (c *cgroup) start(cmd *exec.Cmd) error {
+	dir, err := os.Open(c.path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(dir.Fd()), Pdeathsig: syscall.SIGKILL}
+	return cmd.Start()
+}
+
+// spin starts n processes in c that always want a CPU.
+func (c *cgroup) spin(n int) {
+	c.t.Helper()
+	for i := 0; i < n; i++ {
+		cmd := exec.Command("sh", "-c", "while :; do :; done")
+		if err := c.start(cmd); err != nil {
+			c.t.Fatal(err)
+		}
+		c.procs = append(c.procs, cmd.Process)
+	}
+}
+
+func (c *cgroup) kill() {
+	for _, p := range c.procs {
+		p.Kill()
+	}
+	for _, p := range c.procs {
+		p.Wait()
+	}
+	c.procs = nil
+}
+
+// cpuTime returns the CPU time c has used.
+func (c *cgroup) cpuTime() time.Duration {
+	c.t.Helper()
+	b, err := os.ReadFile(filepath.Join(c.path, "cpu.stat"))
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	var us int64
+	if _, err := fmt.Sscanf(string(b), "usage_usec %d", &us); err != nil {
+		c.t.Fatal(err)
+	}
+	return time.Duration(us) * time.Microsecond
+}
+
+// taskTimes returns the CPU time of each process of c in ns, as /proc/PID/schedstat has it.
+func (c *cgroup) taskTimes() []string {
+	c.t.Helper()
+	var times []string
+	for _, p := range c.procs {
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/schedstat", p.Pid))
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		times = append(times, strings.Fields(string(b))[0])
+	}
+	return times
+}
+
+// usage returns the CPU time that each cgroup uses in d, after a second to settle.
+func usage(d time.Duration, groups ...*cgroup) []time.Duration {
+	time.Sleep(time.Second)
+	used := make([]time.Duration, len(groups))
+	for i, c := range groups {
+		used[i] = -c.cpuTime()
+	}
+	time.Sleep(d)
+	for i, c := range groups {
+		used[i] += c.cpuTime()
+	}
+	return used
+}
+
+// wantRatio checks that used is divided as want, to within a fifth of each part.
+func wantRatio(t *testing.T, used []time.Duration, want ...float64) {
+	t.Helper()
+	var all, parts float64
+	for i := range used {
+		all += float64(used[i])
+		parts += want[i]
+	}
+	for i := range used {
+		got, share := float64(used[i])/all, want[i]/parts
+		t.Logf("cgroup %d: %5.1f%% of the CPU time, want %5.1f%%", i, 100*got, 100*share)
+		if got < 0.8*share || got > 1.2*share {
+			t.Errorf("cgroup %d has the wrong share", i)
+		}
+	}
+}
+
+// startPeriodic runs n periods of runPeriodic in c, and returns how many ended late.
+func startPeriodic(c *cgroup, n int) (late int, err error) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", periodEnv, n))
+	var out strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, os.Stderr
+	if err := c.start(cmd); err != nil {
+		return 0, err
+	}
+	if err := cmd.Wait(); err != nil {
+		return 0, err
+	}
+	_, err = fmt.Sscan(out.String(), &late)
+	return late, err
+}
+
+// runPeriodic uses 3 ms of CPU time every 10 ms, n times, and prints how often that took more than 20 ms.
+func runPeriodic(n int) {
+	runtime.LockOSThread()
+	late := 0
+	due := monotonic()
+	for i := 0; i < n; i++ {
+		due += int64(10 * time.Millisecond)
+		sleepThread(time.Duration(due - monotonic()))
+		spinCPU(3 * time.Millisecond)
+		if now := monotonic(); now-due > int64(20*time.Millisecond) {
+			late++
+			due = now // do not let one late period make the next ones late
+		}
+	}
+	fmt.Println(late)
+}

@@ -32,7 +32,7 @@ LIBBPF_DESTDIR = $(abspath ./$(OUTPUT))
 # The BPF scheduler is written in Go (ebpf/main.go) and built with tinybpf, which runs TinyGo and LLVM's
 # llvm-link, opt, and llc; see ebpf/tinybpf.json.
 BPF_OBJ = ebpf/main.bpf.o
-BPF_SRC = ebpf/main.go ebpf/go.mod ebpf/go.sum ebpf/tinybpf.json
+BPF_SRC = ebpf/main.go ebpf/cgroup.go ebpf/go.mod ebpf/go.sum ebpf/tinybpf.json
 LLVM_DIR ?= $(firstword $(wildcard /usr/lib/llvm-22/bin /usr/lib/llvm-23/bin /usr/local/opt/llvm/bin))
 TINYGO ?= tinygo
 TINYBPF_FLAGS = --tinygo "$(shell command -v $(TINYGO))"
@@ -78,6 +78,13 @@ test-priority: build
 	$(CGOFLAG) go test -a -c -o priority.test -ldflags="$(GO_LDFLAGS)" ./goland_core
 	@vng -r v$(KERNEL_VERSION) --cpus 4 --user root -- \
 		env QUMUN_KERNEL_TEST_OBJ=$(BASEDIR)/ebpf/main.bpf.o ./priority.test -test.v -test.run TestPriorityKernelMode
+
+# Checks that kernel mode divides the CPUs by cgroup v2 cpu.weight.
+.PHONY: test-weight
+test-weight: build
+	$(CGOFLAG) go test -a -c -o weight.test -ldflags="$(GO_LDFLAGS)" ./goland_core
+	@vng -r v$(KERNEL_VERSION) --cpus 4 --user root -- \
+		env QUMUN_KERNEL_TEST_OBJ=$(BASEDIR)/ebpf/main.bpf.o ./weight.test -test.v -test.run TestCgroupWeightKernelMode
 
 .PHONY: libbpf-uapi
 libbpf-uapi: $(LIBBPF_SRC)

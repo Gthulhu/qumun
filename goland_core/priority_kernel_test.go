@@ -30,19 +30,7 @@ func TestPriorityKernelMode(t *testing.T) {
 	}
 	runtime.GOMAXPROCS(4 * cpus) // each spinner below holds an OS thread
 
-	s := core.LoadSched(obj)
-	if err := util.ImportScxEnums(); err != nil {
-		t.Fatal(err)
-	}
-	s.EnableKernelMode()
-	s.SetDefaultSlice(uint64(20 * time.Millisecond))
-	if err := s.AssignUserSchedPid(os.Getpid()); err != nil {
-		t.Fatal(err)
-	}
-	s.Start()
-	if err := s.Attach(); err != nil {
-		t.Fatal(err)
-	}
+	s := attachKernelMode(t, obj)
 	defer s.Close()
 
 	var stop atomic.Bool
@@ -59,13 +47,7 @@ func TestPriorityKernelMode(t *testing.T) {
 	}
 	time.Sleep(time.Second)
 
-	// attached fails t if the kernel ejected the scheduler: the default scheduler would then run the tasks.
-	attached := func(t *testing.T) {
-		if s.Stopped() {
-			uei, err := s.GetUeiData()
-			t.Fatalf("the kernel ejected the scheduler: %s: %s (%v)", uei.GetReason(), uei.GetMessage(), err)
-		}
-	}
+	attached := func(t *testing.T) { checkAttached(t, s) }
 
 	const slice = uint64(5 * time.Millisecond)
 	// thread runs body on its own thread of priority level 1, first bound to cpu if cpu >= 0. The thread exits after.
@@ -175,6 +157,32 @@ func TestPriorityKernelMode(t *testing.T) {
 			t.Logf("the pinned task ran for %d ms in 7 s", during)
 		}
 	})
+}
+
+// attachKernelMode starts the scheduler of the BPF object obj in kernel mode.
+func attachKernelMode(t *testing.T, obj string) *core.Sched {
+	s := core.LoadSched(obj)
+	if err := util.ImportScxEnums(); err != nil {
+		t.Fatal(err)
+	}
+	s.EnableKernelMode()
+	s.SetDefaultSlice(uint64(20 * time.Millisecond))
+	if err := s.AssignUserSchedPid(os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	s.Start()
+	if err := s.Attach(); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// checkAttached fails t if the kernel ejected the scheduler: the default scheduler would then run the tasks.
+func checkAttached(t *testing.T, s *core.Sched) {
+	if s.Stopped() {
+		uei, err := s.GetUeiData()
+		t.Fatalf("the kernel ejected the scheduler: %s: %s (%v)", uei.GetReason(), uei.GetMessage(), err)
+	}
 }
 
 func monotonic() int64 { return clockNs(unix.CLOCK_MONOTONIC) }

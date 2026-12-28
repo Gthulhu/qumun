@@ -4,14 +4,62 @@
 // Author: Ian Chen <ychen.desl@gmail.com>
 
 #include "wrapper.h"
+#include <bpf/btf.h>
 #include <bpf/libbpf.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/utsname.h>
 
 struct main_bpf *global_obj;
+
+/*
+ * Adapts the cgroup callbacks, which kernel mode uses for cpu.weight, to the running kernel. libbpf refuses to load a
+ * struct_ops with a callback that the kernel's struct lacks, as sched_ext_ops does for these without
+ * CONFIG_EXT_GROUP_SCHED. Without them, tasks have only their nice weight.
+ */
+static void adapt_cgroup_ops(struct main_bpf *obj) {
+    struct btf *btf = btf__load_vmlinux_btf();
+    const struct btf_type *t;
+    bool has_cgroup_ops = false;
+    struct utsname uts;
+    unsigned int major, minor;
+    int id, i;
+
+    if (!btf) return; /* loading fails anyway */
+    id = btf__find_by_name_kind(btf, "sched_ext_ops", BTF_KIND_STRUCT);
+    if (id > 0) {
+        t = btf__type_by_id(btf, id);
+        for (i = 0; i < btf_vlen(t); i++) {
+            if (!strcmp(btf__name_by_offset(btf, btf_members(t)[i].name_off), "cgroup_set_weight"))
+                has_cgroup_ops = true;
+        }
+    }
+    btf__free(btf);
+
+    if (!has_cgroup_ops) {
+        obj->struct_ops.goland->cgroup_init = NULL;
+        obj->struct_ops.goland->cgroup_exit = NULL;
+        obj->struct_ops.goland->cgroup_move = NULL;
+        obj->struct_ops.goland->cgroup_set_weight = NULL;
+        bpf_program__set_autoload(obj->progs.goland_cgroup_init, false);
+        bpf_program__set_autoload(obj->progs.goland_cgroup_exit, false);
+        bpf_program__set_autoload(obj->progs.goland_cgroup_move, false);
+        bpf_program__set_autoload(obj->progs.goland_cgroup_set_weight, false);
+        return;
+    }
+    /*
+     * SCX_OPS_HAS_CGROUP_WEIGHT: before Linux 6.15, the kernel warns that cpu.weight has no effect if a scheduler does
+     * not set it. Later kernels warn that it is deprecated.
+     */
+    if (!uname(&uts) && sscanf(uts.release, "%u.%u", &major, &minor) == 2 && major == 6 && minor < 15)
+        obj->struct_ops.goland->flags |= 1ULL << 16;
+}
 
 void *open_skel() {
     struct main_bpf *obj = NULL;
     obj = main_bpf__open();
     main_bpf__create_skeleton(obj);
+    adapt_cgroup_ops(obj);
     global_obj = obj;
     return obj->obj;
 }
