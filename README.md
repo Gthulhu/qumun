@@ -42,9 +42,26 @@ The scheduling policy is based on virtual runtime:
 - Tasks are dispatched from lowest to highest vruntime
 - Latency-sensitive tasks receive priority boost based on voluntary context switches
 
+### CPU weights (kernel mode)
+
+In kernel mode, busy CPUs are divided by cgroup v2 `cpu.weight`, which Kubernetes sets from CPU requests:
+
+- A task's weight is its nice weight times, for each cgroup from its own up to the root, the cgroup's `cpu.weight` over the
+  weight of what is runnable in that cgroup. More threads in a pod do not give it more CPU time.
+- The share is of the whole machine. EEVDF divides each CPU by itself and then balances the load.
+- A waking task preempts one of less than half its weight, unless it has used up its share. Tasks of similar weight do not
+  preempt each other.
+- Light tasks run at least about once a second, however heavy the others are.
+- Priority levels of a policy come on top: a task of level 0-9 preempts whatever its weight is, and levels 10-20 still move
+  a task forward in the queue. Lower is stronger.
+- Without the `cpu` controller, or on a kernel without `CONFIG_EXT_GROUP_SCHED`, only nice counts.
+
+`cpu.max` (CPU limits) is not enforced for tasks of a sched_ext scheduler unless it does so itself, and qumun does not.
+User mode does not use `cpu.weight`. See `ebpf/cgroup.go`, and `make test-weight`.
+
 ## Building
 
-The BPF half of the scheduler is written in Go, in `ebpf/main.go`, and compiled to a BPF object with
+The BPF half of the scheduler is written in Go, in `ebpf/main.go` and `ebpf/cgroup.go`, and compiled to a BPF object with
 [tinybpf](https://github.com/kyleseneker/tinybpf), which `ebpf/go.mod` pins and `go tool tinybpf` runs.
 
 Prerequisites:
