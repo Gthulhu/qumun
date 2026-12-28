@@ -121,8 +121,16 @@ func TestCgroupWeightKernelMode(t *testing.T) {
 	run("the lightest tasks do not starve", func(t *testing.T) {
 		light, heavy := newCgroup(t, cgroupRoot, "light", 1), newCgroup(t, cgroupRoot, "heavy", 100)
 		light.spin(48)
+		var pinned unix.CPUSet
+		pinned.Set(0)
+		for _, p := range light.procs[:4] {
+			if err := unix.SchedSetaffinity(p.Pid, &pinned); err != nil {
+				t.Fatal(err)
+			}
+		}
 		heavy.spin(2 * cpus)
-		heavy.setWeight(10000) // only now, as this test then has little weight too
+		time.Sleep(time.Second) // the light ones queue up while they are not that light yet
+		heavy.setWeight(10000)  // only now, as this test then has little weight too
 		time.Sleep(time.Second)
 		before := light.taskTimes()
 		time.Sleep(7 * time.Second) // more than the 5 s after which the kernel ejects a scheduler that starves a task

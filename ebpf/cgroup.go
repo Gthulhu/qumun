@@ -98,6 +98,9 @@ var runnable_weight uint64 = 0
 //go:section .data.weight
 var root_id uint64 = 0
 
+// The exported functions here are BPF global functions: the verifier checks each once for all arguments, not anew on each
+// path that leads to it, which is too much for that of Linux 6.12 or 7.0.
+
 func cgroupID(cgrp *bpfCoreCgroup) uint64 {
 	if cgrp == nil {
 		return 0
@@ -127,62 +130,68 @@ func syncContrib(c, parent *cgroupCtx) bool {
 	return toggled
 }
 
-// addWeight adds weight, which may be negative, to the runnable tasks of the cgroup id.
+// add_weight adds weight, which may be negative, to the runnable tasks of the cgroup id.
 //
-//go:noinline
-func addWeight(id, weight uint64) {
+//export add_weight
+func add_weight(id, weight uint64) int32 {
 	atomic.AddUint64(&runnable_weight, weight)
 	c := cgroups.Lookup(&id)
 	if c == nil {
-		return
+		return 0
 	}
 	total := atomic.AddUint64(&c.Total, weight)
 	if total != 0 && total != weight {
-		return // c was active and still is
+		return 0 // c was active and still is
 	}
 	for depth := 0; depth < maxCgroupDepth; depth++ {
-		if c == nil {
-			return
-		}
 		parentID := c.ParentID
 		parent := cgroups.Lookup(&parentID)
 		if parent == nil || !syncContrib(c, parent) {
-			return
+			break
 		}
 		c = parent
 	}
+	return 0
 }
 
 // taskScale returns the scale of p from its effective weight.
-//
-//go:noinline
 func taskScale(p *bpfCoreTaskStruct, tctx *taskCtx) uint64 {
-	if p == nil || tctx == nil {
-		return scaleOne
-	}
-	weight := uint64(p.Scx.Weight)
+	weight := p.Scx.Weight
 	if weight == 0 {
 		weight = 1
 	}
+	uncounted := uint32(0)
+	if tctx.RunWeight == 0 { // ops.select_cpu runs before ops.runnable
+		uncounted = 1
+	}
+	return scale_in_cgroup(tctx.CgroupID, weight, uncounted)
+}
+
+// scale_in_cgroup returns the scale of a task with a weight in the cgroup id. If uncounted is not 0, the cgroup's total does
+// not include the task yet.
+//
+//export scale_in_cgroup
+func scale_in_cgroup(id uint64, taskWeight, uncounted uint32) uint64 {
+	weight := uint64(taskWeight)
 	effective := weight << effectiveShift
-	counted := tctx.RunWeight != 0 // ops.select_cpu runs before ops.runnable
-	id := tctx.CgroupID
-	c := cgroups.Lookup(&id)
 	for depth := 0; depth < maxCgroupDepth; depth++ {
+		c := cgroups.Lookup(&id)
 		if c == nil || c.ParentID == 0 {
 			break
 		}
 		total := c.Total
-		if !counted {
+		if uncounted != 0 {
 			total += weight
 		}
 		if total < weight {
 			total = weight // its peers are just leaving
 		}
-		weight, counted = c.Weight, c.Contrib != 0
+		weight, uncounted = c.Weight, 0
+		if c.Contrib == 0 {
+			uncounted = 1
+		}
 		effective = div(effective*weight, total)
-		parentID := c.ParentID
-		c = cgroups.Lookup(&parentID)
+		id = c.ParentID
 	}
 	return scaleOf(effective)
 }
@@ -255,7 +264,7 @@ func charge(tctx *taskCtx, now uint64) {
 	atomic.AddUint64(&vtime_now, div(ran*defaultWeight, rootWeight()))
 }
 
-// deadlineOf returns the deadline of a task from its state: see taskDeadline.
+// deadlineOf returns the deadline of a task from its state: see task_deadline.
 func deadlineOf(tctx *taskCtx) uint64 {
 	awake := tctx.AwakeVtime
 	if limit := toVruntime(tctx.Scale, slice_lag); awake > limit {
@@ -286,54 +295,50 @@ func recharge(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) {
 	publishRun(cpu, p, tctx, false)
 }
 
-// claimLighter reports whether cpu runs a much lighter task than one with the given scale and deadline, which it may
-// preempt, and if so records that it does, so that the next one looks elsewhere.
+// claim_lighter returns 1 if cpu runs a much lighter task than one with the given scale and deadline, which may then preempt
+// it, and records that it does, so that the next one looks elsewhere.
 //
-//go:noinline
-func claimLighter(cpu uint32, scale, deadline, now uint64) bool {
+//export claim_lighter
+func claim_lighter(cpu uint32, scale, deadline, now uint64) int32 {
 	run := cpu_runs.Lookup(&cpu)
 	if run == nil {
-		return false
+		return 0
 	}
 	running := run.Scale
 	if running < heavierFactor*scale {
-		return false
+		return 0
 	}
 	if !timeBefore(deadline, run.Deadline+toVruntime(running, uint64(timeDelta(now, run.StartTs)))) {
-		return false
+		return 0
 	}
-	return atomic.CompareAndSwapUint64(&run.Scale, running, scale)
+	if !atomic.CompareAndSwapUint64(&run.Scale, running, scale) {
+		return 0
+	}
+	return 1
 }
 
-// preemptLighter makes a CPU that runs a much lighter task than p take the next task from the DSQs, where p now is with
-// deadline. A task that has used up its share has a late deadline, and preempts nothing.
-func preemptLighter(p *bpfCoreTaskStruct, prevCPU int32, deadline uint64, onlyPrev bool) {
-	if p == nil {
-		return
-	}
+// preempt_lighter makes a CPU that runs a much lighter task than p take the next task from the DSQs, where p now is with
+// deadline. It looks at nr CPUs from prevCPU on. A task that has used up its share has a late deadline, and preempts nothing.
+//
+//export preempt_lighter
+func preempt_lighter(p *bpfCoreTaskStruct, prevCPU int32, deadline, nr uint64) int32 {
 	tctx := tryLookupTaskCtx(p)
 	if tctx == nil {
-		return
+		return 0
 	}
 	now, scale := scxBpfNow(), tctx.Scale
-	if claimLighter(uint32(prevCPU), scale, deadline, now) {
-		bpfKfuncScxBpfKickCpu(prevCPU, __SCX_KICK_PREEMPT)
-		return
-	}
-	if onlyPrev {
-		return
-	}
-	for i := range bpf.For(1, int32(nr_cpu_ids)) { // from the next CPU on, so that the first are not preferred
-		// Computed from i alone: older state in the loop keeps Linux 7.0's verifier from seeing that it converges.
+	bpf.Loop(uint32(nr), func(i uint64) int64 {
 		cpu := uint32(prevCPU) + uint32(i)
 		if cpu >= uint32(nr_cpu_ids) {
 			cpu -= uint32(nr_cpu_ids)
 		}
-		if bpfKfuncBpfCpumaskTestCpu(cpu, p.CpusPtr) && claimLighter(cpu, scale, deadline, now) {
+		if bpfKfuncBpfCpumaskTestCpu(cpu, p.CpusPtr) && claim_lighter(cpu, scale, deadline, now) != 0 {
 			bpfKfuncScxBpfKickCpu(int32(cpu), __SCX_KICK_PREEMPT)
-			return
+			return 1
 		}
-	}
+		return 0
+	}, 0)
+	return 0
 }
 
 // iterScxDsq is struct bpf_iter_scx_dsq.
@@ -393,8 +398,8 @@ func serveStarved(dsqID uint64, cpu int32, move bool) bool {
 	bpfKfuncBpfIterScxDsqNew(&it, dsqID, scxDSQIterRev)
 	if p := bpfKfuncBpfIterScxDsqNext(&it); p != nil {
 		tctx := task_ctx_stor.TaskStorageGet(unsafe.Pointer(p), nil, 0)
-		if tctx != nil && timeDelta(scxBpfNow(), tctx.QueuedAt) > maxWeightWaitNs && !isMigrationDisabled(p) &&
-			bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr) {
+		if tctx != nil && timeDelta(scxBpfNow(), tctx.QueuedAt) > maxWeightWaitNs && (dsqID != sharedDSQ ||
+			!isMigrationDisabled(p) && bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr)) {
 			if !move {
 				served = true
 			} else if bpf.KsymExists(bpfKfuncScxBpfDsqMove) {
@@ -424,14 +429,14 @@ func extendByWeight(p *bpfCoreTaskStruct) {
 	}
 	cpu := int32(bpf.GetSmpProcessorID())
 	_, deadline, scale, ok := nextDSQ(cpu)
-	if !ok || serveStarved(sharedDSQ, cpu, false) {
+	if !ok || serveStarved(sharedDSQ, cpu, false) || serveStarved(cpuToDSQ(cpu), cpu, false) {
 		return
 	}
 	recharge(p, cpu, tctx)
 	if !timeBefore(deadlineOf(tctx), deadline) && (tctx.TurnNs >= fairSlice(cpu, tctx) || heavierFactor*scale <= tctx.Scale) {
 		return
 	}
-	p.Scx.Slice = taskSlice(cpu, tctx)
+	p.Scx.Slice = task_slice(cpu, tctx)
 }
 
 func goland_quiescent(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
@@ -439,7 +444,7 @@ func goland_quiescent(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 		return 0
 	}
 	if tctx := tryLookupTaskCtx(p); tctx != nil && tctx.RunWeight != 0 {
-		addWeight(tctx.RunCgroupID, -tctx.RunWeight)
+		add_weight(tctx.RunCgroupID, -tctx.RunWeight)
 		tctx.RunWeight = 0
 	}
 	return 0
