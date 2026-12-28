@@ -78,9 +78,11 @@ type cgroupCtx struct {
 
 // cpuRun is what a CPU runs, for tasks that look for a CPU to preempt.
 type cpuRun struct {
-	Scale    uint64 // 0 if it may not be preempted by weight
-	Deadline uint64 // when it started, or was last charged
-	StartTs  uint64
+	Scale     uint64 // 0 if it may not be preempted by weight
+	Deadline  uint64 // when it started, or was last charged
+	StartTs   uint64
+	Displaced uint32 // the priority task that ops.dispatch took the CPU from before its time, or 0
+	_         uint32
 }
 
 var (
@@ -274,11 +276,52 @@ func publishRun(cpu int32, p *bpfCoreTaskStruct, tctx *taskCtx, boosted bool) {
 		return
 	}
 	run.Deadline, run.StartTs = deadlineOf(tctx), tctx.StartTs
+	run.Displaced = 0
 	if boosted || (isKthread(p) && p.NrCpusAllowed == 1) {
 		run.Scale = 0
 	} else {
 		run.Scale = tctx.Scale
 	}
+}
+
+// closeToWeight makes claim_lighter leave cpu alone, which a priority task takes over. The task will do so itself when it
+// starts, but others may look before.
+func closeToWeight(cpu int32) {
+	key := uint32(cpu)
+	if run := cpu_runs.Lookup(&key); run != nil {
+		run.Scale = 0
+	}
+}
+
+// noteDisplaced records, for ops.dispatch on cpu, whether the next task takes the CPU from the priority task prev before
+// its time. It can: preempt_lighter may ask for the CPU while it runs a light task, and the request arrive when prev has
+// taken over. The kernel enqueues prev after it has picked the next task, too late for prev to preempt that.
+//
+// The kernel calls ops.dispatch only if the local DSQ is empty, so prev does not give way to a task that waits there.
+func noteDisplaced(cpu int32, prev *bpfCoreTaskStruct) {
+	key := uint32(cpu)
+	run := cpu_runs.Lookup(&key)
+	if run == nil {
+		return
+	}
+	run.Displaced = 0
+	if prev == nil || !isQueued(prev) || priorityLevel(uint32(prev.Pid)) >= 10 {
+		return
+	}
+	if tctx := tryLookupTaskCtx(prev); tctx != nil && scxBpfNow()-tctx.StartTs < priorityRunLimitNs {
+		run.Displaced = uint32(prev.Pid)
+	}
+}
+
+// takeDisplaced reports whether p is the task that noteDisplaced recorded for cpu, once.
+func takeDisplaced(cpu int32, pid uint32) bool {
+	key := uint32(cpu)
+	run := cpu_runs.Lookup(&key)
+	if run == nil || run.Displaced != pid {
+		return false
+	}
+	run.Displaced = 0
+	return true
 }
 
 // recharge charges p, which keeps running on cpu, and brings its scale and what others see up to date.

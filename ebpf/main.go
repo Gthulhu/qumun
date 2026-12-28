@@ -824,18 +824,24 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 		}
 	}
 	priority_last_at = scxBpfNow()
-	flags := __SCX_ENQ_PREEMPT
-	if taskPrio >= runningPriority(cpu) {
+	flags, kick := __SCX_ENQ_PREEMPT, __SCX_KICK_IDLE
+	if kernel_mode && takeDisplaced(cpu, pid) {
+		// The next task has been picked, but does not run yet: let it start, and preempt it then.
+		flags, kick = __SCX_ENQ_HEAD, __SCX_KICK_PREEMPT
+	} else if taskPrio >= runningPriority(cpu) {
 		// Preempt only a task of strictly lower priority.
 		flags = __SCX_ENQ_HEAD
 	} else {
 		// p takes the CPU over. Record it now rather than when p starts, so that a priority task that wakes in
 		// between looks for another CPU instead of preempting p's.
 		running_task.Update(&cpu, &pid, bpf.Any)
+		if kernel_mode {
+			closeToWeight(cpu)
+		}
 	}
 	scxBpfDsqInsert(p, __SCX_DSQ_LOCAL_ON|uint64(uint32(cpu)), prioSlice, flags)
 	atomic.AddUint64(dispatchCounter, 1)
-	bpfKfuncScxBpfKickCpu(cpu, __SCX_KICK_IDLE)
+	bpfKfuncScxBpfKickCpu(cpu, kick)
 	return true
 }
 
@@ -1458,6 +1464,7 @@ func keepRunning(p *bpfCoreTaskStruct) bool { return isQueued(p) }
 
 func goland_dispatch(ctx unsafe.Pointer, cpu int32, prev *bpfCoreTaskStruct) int32 {
 	if kernel_mode {
+		noteDisplaced(cpu, prev)
 		if serveStarved(sharedDSQ, cpu, true) || serveStarved(cpuToDSQ(cpu), cpu, true) {
 			return 0
 		}
@@ -1476,6 +1483,7 @@ func goland_dispatch(ctx unsafe.Pointer, cpu int32, prev *bpfCoreTaskStruct) int
 				tctx.TurnNs = 0
 			}
 			prev.Scx.Slice = task_slice(cpu, tctx)
+			takeDisplaced(cpu, uint32(prev.Pid)) // it was not
 		}
 		return 0
 	}

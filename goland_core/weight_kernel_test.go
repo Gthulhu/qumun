@@ -22,10 +22,18 @@ const (
 	periodEnv  = "QUMUN_KERNEL_TEST_PERIODS"
 )
 
+func init() {
+	if os.Getenv(periodEnv) != "" {
+		runtime.LockOSThread() // to the main thread, whose ID is the process ID that a policy is set for
+	}
+}
+
 // TestMain runs a periodic task instead of the tests in the processes that startPeriodic starts.
 func TestMain(m *testing.M) {
-	if n, err := strconv.Atoi(os.Getenv(periodEnv)); err == nil {
-		runPeriodic(n)
+	var n int
+	var every, work time.Duration
+	if _, err := fmt.Sscan(os.Getenv(periodEnv), &n, &every, &work); err == nil {
+		runPeriodic(n, every, work)
 		return
 	}
 	os.Exit(m.Run())
@@ -108,10 +116,7 @@ func TestCgroupWeightKernelMode(t *testing.T) {
 	run("a task that needs less than its share gets it", func(t *testing.T) {
 		batch, server := newCgroup(t, cgroupRoot, "batch", 100), newCgroup(t, cgroupRoot, "server", 1000)
 		batch.spin(4 * cpus)
-		late, err := startPeriodic(server, 300)
-		if err != nil {
-			t.Fatal(err)
-		}
+		late := startPeriodic(server, 300, 10*time.Millisecond, 3*time.Millisecond).wait()
 		t.Logf("%d of 300 periods of 10 ms with 3 ms of work ended after more than 20 ms", late)
 		if late > 15 {
 			t.Error("too many")
@@ -159,6 +164,34 @@ func TestCgroupWeightKernelMode(t *testing.T) {
 		t.Logf("%v without a policy, %v with level 1, in %v", without, with, window)
 		if with < window/4 || with < 3*without {
 			t.Error("a task with priority level 1 in a light cgroup got too little")
+		}
+	})
+
+	// A heavy task that a priority task preempts looks for a CPU with a light one, which another priority task may be taking
+	// over at that moment. That one must not lose the CPU to the heavy task for a whole slice. With as many priority tasks
+	// as CPUs, there is often nowhere else to go.
+	run("weight does not take a CPU from a policy", func(t *testing.T) {
+		const periods = 1500
+		light, heavy := newCgroup(t, cgroupRoot, "light", 1), newCgroup(t, cgroupRoot, "heavy", 1000)
+		light.spin(2 * cpus)
+		heavy.spin(cpus / 2)
+		var critical []*periodic
+		for range cpus {
+			c := startPeriodic(heavy, periods, 10*time.Millisecond, 2*time.Millisecond)
+			pid := uint32(c.cmd.Process.Pid)
+			if err := s.UpdatePriorityTaskWithPrio(pid, uint64(5*time.Millisecond), 1); err != nil {
+				t.Fatal(err)
+			}
+			defer s.RemovePriorityTask(pid)
+			critical = append(critical, c)
+		}
+		late := 0
+		for _, c := range critical {
+			late += c.wait()
+		}
+		t.Logf("%d of %d periods ended after more than 20 ms", late, periods*cpus)
+		if late > periods*cpus/400 {
+			t.Error("too many")
 		}
 	})
 }
@@ -306,31 +339,47 @@ func wantRatio(t *testing.T, used []time.Duration, want ...float64) {
 	}
 }
 
-// startPeriodic runs n periods of runPeriodic in c, and returns how many ended late.
-func startPeriodic(c *cgroup, n int) (late int, err error) {
-	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", periodEnv, n))
-	var out strings.Builder
-	cmd.Stdout, cmd.Stderr = &out, os.Stderr
-	if err := c.start(cmd); err != nil {
-		return 0, err
-	}
-	if err := cmd.Wait(); err != nil {
-		return 0, err
-	}
-	_, err = fmt.Sscan(out.String(), &late)
-	return late, err
+// periodic is a process of runPeriodic.
+type periodic struct {
+	t   *testing.T
+	cmd *exec.Cmd
+	out strings.Builder
 }
 
-// runPeriodic uses 3 ms of CPU time every 10 ms, n times, and prints how often that took more than 20 ms.
-func runPeriodic(n int) {
-	runtime.LockOSThread()
+// startPeriodic starts runPeriodic with n periods in c.
+func startPeriodic(c *cgroup, n int, every, work time.Duration) *periodic {
+	c.t.Helper()
+	p := &periodic{t: c.t, cmd: exec.Command(os.Args[0])}
+	p.cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d %d %d", periodEnv, n, every, work))
+	p.cmd.Stdout, p.cmd.Stderr = &p.out, os.Stderr
+	if err := c.start(p.cmd); err != nil {
+		c.t.Fatal(err)
+	}
+	c.procs = append(c.procs, p.cmd.Process)
+	return p
+}
+
+// wait returns how many periods ended late, after the last one.
+func (p *periodic) wait() (late int) {
+	p.t.Helper()
+	if err := p.cmd.Wait(); err != nil {
+		p.t.Fatal(err)
+	}
+	if _, err := fmt.Sscan(p.out.String(), &late); err != nil {
+		p.t.Fatal(err)
+	}
+	return late
+}
+
+// runPeriodic uses the CPU for the time work in every period, n times, and prints how often the work ended more than 20 ms
+// after it was due. All its processes wake at the same time.
+func runPeriodic(n int, every, work time.Duration) {
 	late := 0
 	due := monotonic()
-	for i := 0; i < n; i++ {
-		due += int64(10 * time.Millisecond)
+	for range n {
+		due += int64(every) - due%int64(every)
 		sleepThread(time.Duration(due - monotonic()))
-		spinCPU(3 * time.Millisecond)
+		spinCPU(work)
 		if now := monotonic(); now-due > int64(20*time.Millisecond) {
 			late++
 			due = now // do not let one late period make the next ones late
