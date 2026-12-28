@@ -234,15 +234,8 @@ func div(a, b uint64) uint64 {
 	return a / b
 }
 
-// toVruntime converts CPU time to vruntime, and fromVruntime back.
+// toVruntime converts CPU time to vruntime.
 func toVruntime(scale, ns uint64) uint64 { return ns * scale >> scaleShift }
-
-func fromVruntime(scale, vruntime uint64) uint64 {
-	if scale == 0 {
-		return vruntime
-	}
-	return div(vruntime<<scaleShift, scale)
-}
 
 // maxVruntimeLead returns how far a lighter task's deadline may be ahead of the global vruntime. If heavier tasks keep all
 // CPUs busy, each has at most an equal part of all weight per CPU, so the global vruntime advances at least this much in
