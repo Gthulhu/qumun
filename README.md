@@ -54,6 +54,8 @@ Busy CPUs are divided by cgroup v2 `cpu.weight`, which Kubernetes sets from CPU 
   that has had the CPU for 5 ms.
 - A task whose previous burst took 15 ms or more, or whose current one has reached 40 ms, does neither. It waits for the end
   of a slice.
+- **Known problem:** a thread that falls behind and works without sleeping has a long burst too, so the last two rules slow it
+  down further. A policy of level 0-9 prevents that.
 - Light tasks run at least about once a second, however heavy the others are.
 - Priority levels of a policy come on top: a task of level 0-9 preempts whatever its weight is, and levels 10-20 still move
   a task forward in the queue. Lower is stronger.
