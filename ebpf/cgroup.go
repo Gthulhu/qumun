@@ -557,6 +557,15 @@ func serveStarved(dsqID uint64, cpu int32, move bool) bool {
 	return served
 }
 
+// extension returns for how long a task that keeps its CPU does so. In user mode it is brief, as a task that wakes up then
+// cannot take the CPU at once, and neither can the userspace scheduler.
+func extension(cpu int32, tctx *taskCtx) uint64 {
+	if !kernel_mode {
+		return minSliceNs
+	}
+	return task_slice(cpu, tctx)
+}
+
 // yieldsToShorter reports whether the task that runs on cpu has had its turn and the next one is in a much shorter burst.
 func yieldsToShorter(cpu int32, tctx *taskCtx) bool {
 	run := timeDelta(scxBpfNow(), tctx.StartTs)
@@ -594,9 +603,8 @@ func extendByWeight(p *bpfCoreTaskStruct) {
 		return
 	}
 	own := recharge(p, cpu, tctx)
-	// In user mode, p would be with the userspace scheduler for a while and could not be picked, so it does not give way to
-	// that at the end of every slice if it is owed time. But the tasks the scheduler has to dispatch must not wait for long.
-	if !kernel_mode && tctx.TurnNs >= minTurnNs && usersched_running == 0 && userschedHasPendingTasks() {
+	// The next task may be one that the userspace scheduler puts first, and so may those that it has yet to dispatch.
+	if !kernel_mode && (deadline == 0 || usersched_running == 0 && userschedHasPendingTasks()) {
 		return
 	}
 	if tctx.TurnNs >= minTurnNs && isSimilarScale(scale, tctx.Scale) && isShorterBurst(burst, tctx.ExecRuntime) {
@@ -605,7 +613,7 @@ func extendByWeight(p *bpfCoreTaskStruct) {
 	if !timeBefore(own, deadline) && (tctx.TurnNs >= fairSlice(cpu, tctx) || heavierFactor*scale <= tctx.Scale) {
 		return
 	}
-	p.Scx.Slice = task_slice(cpu, tctx)
+	p.Scx.Slice = extension(cpu, tctx)
 }
 
 func goland_quiescent(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {

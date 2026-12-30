@@ -1536,14 +1536,16 @@ func goland_enqueue(ctx unsafe.Pointer, p *bpfCoreTaskStruct, enqFlags uint64) i
 }
 
 // handleDispatchedTask dispatches one task of the dispatched user ring buffer. Its result is the C version's,
-// !!scx_bpf_dispatch_nr_slots(): 1, which stops the drain, while a dispatch slot is left.
+// !!scx_bpf_dispatch_nr_slots(): 1, which stops the drain, while a dispatch slot is left. By weight, tasks are extended without
+// ops.dispatch, so there the drain goes on while a slot is left: the rest would have to wait for the next ops.dispatch.
 func handleDispatchedTask(dynptr unsafe.Pointer) int64 {
 	task := (*dispatchedTaskCtx)(bpf.DynptrData(dynptr, 0, uint32(unsafe.Sizeof(dispatchedTaskCtx{}))))
 	if task == nil {
 		return 0
 	}
 	dispatchTask(task)
-	if bpfKfuncScxBpfDispatchNrSlots() != 0 {
+	slotLeft := bpfKfuncScxBpfDispatchNrSlots() != 0
+	if slotLeft != weighted() {
 		return 1
 	}
 	return 0
@@ -1580,7 +1582,7 @@ func dispatchByWeight(cpu int32, prev *bpfCoreTaskStruct) {
 		recharge(prev, cpu, tctx)
 		tctx.TurnNs = 0
 	}
-	prev.Scx.Slice = task_slice(cpu, tctx)
+	prev.Scx.Slice = extension(cpu, tctx)
 	takeDisplaced(cpu, uint32(prev.Pid)) // it was not
 }
 
