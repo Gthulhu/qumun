@@ -3,17 +3,22 @@
 package core_test
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/Gthulhu/plugin/plugin/gthulhu"
+	core "github.com/Gthulhu/qumun/goland_core"
+	"github.com/Gthulhu/qumun/util"
 	"golang.org/x/sys/unix"
 )
 
@@ -43,6 +48,83 @@ func TestMain(m *testing.M) {
 // TestPriorityKernelMode, it attaches the scheduler and needs QUMUN_KERNEL_TEST_OBJ: "make test-weight" runs it in a
 // virtme-ng guest.
 func TestCgroupWeightKernelMode(t *testing.T) {
+	testCgroupWeight(t, func(t *testing.T, obj string) *core.Sched {
+		s := attachKernelMode(t, obj)
+		t.Cleanup(s.Close)
+		return s
+	})
+}
+
+// TestCgroupWeightUserMode checks the same in user mode with the gthulhu plugin.
+func TestCgroupWeightUserMode(t *testing.T) { testCgroupWeight(t, attachUserMode) }
+
+// attachUserMode starts the scheduler of the BPF object obj in user mode with the gthulhu plugin, and a loop like that of
+// Gthulhu that dispatches its tasks. Both end with the test.
+func attachUserMode(t *testing.T, obj string) *core.Sched {
+	// This process also starts others. If the Go runtime stops the world meanwhile, for a garbage collection or to adapt
+	// GOMAXPROCS, it waits until the new process calls exec, which waits for the stopped loop to schedule it.
+	debug.SetGCPercent(-1)
+	runtime.GOMAXPROCS(runtime.NumCPU())
+	s := core.LoadSched(obj)
+	if err := util.ImportScxEnums(); err != nil {
+		t.Fatal(err)
+	}
+	const slice, minSlice = uint64(20 * time.Millisecond), uint64(time.Millisecond)
+	s.SetPlugin(gthulhu.NewGthulhuPlugin(slice, minSlice))
+	s.EnableAdaptiveWakeup()
+	s.SetDefaultSlice(minSlice)
+	s.SetBuiltinIdle(true)
+	if err := s.AssignUserSchedPid(os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	s.Start()
+	if err := s.Attach(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		for ctx.Err() == nil {
+			if err := dispatchOne(ctx, s, minSlice); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { cancel(); <-done; s.Close() })
+	return s
+}
+
+// dispatchOne takes the tasks from the queue, and dispatches one or waits.
+func dispatchOne(ctx context.Context, s *core.Sched, minSlice uint64) error {
+	if n := s.DrainQueuedTask(); n > 0 {
+		s.DecNrQueued(n)
+	}
+	task := s.SelectQueuedTask()
+	if task == nil {
+		s.BlockTilReadyForDequeue(ctx)
+		return s.QueuedError()
+	}
+	d := core.NewDispatchedTask(task)
+	d.Vtime, d.SliceNs = task.Vtime, minSlice*task.Weight/100
+	var err error
+	if err, d.Cpu = s.SelectCPU(task); err != nil {
+		return err
+	}
+	if err := s.DispatchTask(d); err != nil {
+		return err
+	}
+	if s.GetPoolCount() == 0 {
+		core.NotifyComplete(0)
+		return s.YieldScheduler()
+	}
+	return nil
+}
+
+func testCgroupWeight(t *testing.T, attach func(*testing.T, string) *core.Sched) {
 	obj := os.Getenv("QUMUN_KERNEL_TEST_OBJ")
 	if obj == "" {
 		t.Skip("QUMUN_KERNEL_TEST_OBJ is not set")
@@ -55,8 +137,7 @@ func TestCgroupWeightKernelMode(t *testing.T) {
 	early := newCgroup(t, cgroupRoot, "early", 300) // before the scheduler starts, which must learn of it too
 	early.spin(cpus)
 
-	s := attachKernelMode(t, obj)
-	defer s.Close()
+	s := attach(t, obj)
 
 	const window = 4 * time.Second
 	run := func(name string, body func(t *testing.T)) {
@@ -164,6 +245,18 @@ func TestCgroupWeightKernelMode(t *testing.T) {
 		t.Logf("%v without a policy, %v with level 1, in %v", without, with, window)
 		if with < window/4 || with < 3*without {
 			t.Error("a task with priority level 1 in a light cgroup got too little")
+		}
+	})
+
+	// All are in one cgroup, so of equal weight, and there is no lighter task to preempt.
+	run("a short burst preempts a long one of equal weight", func(t *testing.T) {
+		same := newCgroup(t, cgroupRoot, "same", 100)
+		same.spin(cpus)
+		time.Sleep(time.Second)
+		late := startPeriodic(same, 1000, 5*time.Millisecond, 500*time.Microsecond).wait()
+		t.Logf("%d of 1000 periods of 5 ms with 0.5 ms of work ended after more than 10 ms", late)
+		if late > 50 {
+			t.Error("too many")
 		}
 	})
 
@@ -371,8 +464,8 @@ func (p *periodic) wait() (late int) {
 	return late
 }
 
-// runPeriodic uses the CPU for the time work in every period, n times, and prints how often the work ended more than 20 ms
-// after it was due. All its processes wake at the same time.
+// runPeriodic uses the CPU for the time work in every period, n times, and prints how often the work ended more than two
+// periods after it was due. All its processes wake at the same time.
 func runPeriodic(n int, every, work time.Duration) {
 	late := 0
 	due := monotonic()
@@ -380,7 +473,7 @@ func runPeriodic(n int, every, work time.Duration) {
 		due += int64(every) - due%int64(every)
 		sleepThread(time.Duration(due - monotonic()))
 		spinCPU(work)
-		if now := monotonic(); now-due > int64(20*time.Millisecond) {
+		if now := monotonic(); now-due > int64(2*every) {
 			late++
 			due = now // do not let one late period make the next ones late
 		}

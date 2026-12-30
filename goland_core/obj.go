@@ -13,6 +13,7 @@ import (
 
 	"github.com/Gthulhu/plugin/models"
 	"github.com/Gthulhu/plugin/plugin"
+	"github.com/Gthulhu/plugin/plugin/gthulhu"
 	bpf "github.com/aquasecurity/libbpfgo"
 	"github.com/cilium/ebpf"
 	"golang.org/x/sys/unix"
@@ -67,8 +68,13 @@ func LoadSched(objPath string) *Sched {
 	return s
 }
 
+// SetPlugin sets the scheduler's policy. In user mode, tasks are also ordered by cpu.weight if it is the gthulhu plugin;
+// for others, the order is theirs to decide. Call it before Start.
 func (s *Sched) SetPlugin(p plugin.CustomScheduler) {
 	s.plugin = p
+	if _, ok := p.(*gthulhu.GthulhuPlugin); ok {
+		s.EnableCgroupWeight()
+	}
 }
 
 func (s *Sched) Start() {

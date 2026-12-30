@@ -85,6 +85,8 @@ test-weight: build
 	$(CGOFLAG) go test -a -c -o weight.test -ldflags="$(GO_LDFLAGS)" ./goland_core
 	@vng -r v$(KERNEL_VERSION) --cpus 4 --user root -- \
 		env QUMUN_KERNEL_TEST_OBJ=$(BASEDIR)/ebpf/main.bpf.o ./weight.test -test.v -test.run TestCgroupWeightKernelMode
+	@vng -r v$(KERNEL_VERSION) --cpus 4 --user root -- \
+		env QUMUN_KERNEL_TEST_OBJ=$(BASEDIR)/ebpf/main.bpf.o ./weight.test -test.v -test.run TestCgroupWeightUserMode
 
 .PHONY: libbpf-uapi
 libbpf-uapi: $(LIBBPF_SRC)

@@ -75,6 +75,7 @@ func (s *Sched) GetNrScheduled() uint64 {
 	return atomic.LoadUint64(nrScheduled)
 }
 
+// NotifyComplete tells BPF how many tasks the userspace scheduler has taken from the queue but not yet dispatched.
 func NotifyComplete(nr_pending uint64) error {
 	schedbridge.StoreUint64(unsafe.Pointer(nrScheduled), nr_pending)
 	return nil
@@ -85,7 +86,11 @@ func (s *Sched) SubNrQueued() error {
 	return nil
 }
 
+// DecNrQueued records that the userspace scheduler has taken num tasks from the queue. They count as scheduled until
+// NotifyComplete: BPF gives the userspace scheduler a CPU only while it has work, and must not take it for idle if the Go
+// runtime moves it to another thread, which then needs a CPU, before it has dispatched them.
 func (s *Sched) DecNrQueued(num uint64) error {
+	atomic.AddUint64(nrScheduled, num)
 	schedbridge.SubUint64(unsafe.Pointer(nrQueued), num)
 	return nil
 }

@@ -42,22 +42,37 @@ The scheduling policy is based on virtual runtime:
 - Tasks are dispatched from lowest to highest vruntime
 - Latency-sensitive tasks receive priority boost based on voluntary context switches
 
-### CPU weights (kernel mode)
+### CPU weights
 
-In kernel mode, busy CPUs are divided by cgroup v2 `cpu.weight`, which Kubernetes sets from CPU requests:
+Busy CPUs are divided by cgroup v2 `cpu.weight`, which Kubernetes sets from CPU requests:
 
 - A task's weight is its nice weight times, for each cgroup from its own up to the root, the cgroup's `cpu.weight` over the
   weight of what is runnable in that cgroup. More threads in a pod do not give it more CPU time.
 - The share is of the whole machine. EEVDF divides each CPU by itself and then balances the load.
-- A waking task preempts one of less than half its weight, unless it has used up its share. Tasks of similar weight do not
-  preempt each other.
+- A waking task preempts one of less than half its weight, unless it has used up its share.
+- A task preempts one of similar weight that has run for at least 5 ms longer since it last slept (counted up to 40 ms), once
+  that has had the CPU for 5 ms.
+- A task whose previous burst took 15 ms or more, or whose current one has reached 40 ms, does neither. It waits for the end
+  of a slice.
 - Light tasks run at least about once a second, however heavy the others are.
 - Priority levels of a policy come on top: a task of level 0-9 preempts whatever its weight is, and levels 10-20 still move
   a task forward in the queue. Lower is stronger.
 - Without the `cpu` controller, or on a kernel without `CONFIG_EXT_GROUP_SCHED`, only nice counts.
 
 `cpu.max` (CPU limits) is not enforced for tasks of a sched_ext scheduler unless it does so itself, and qumun does not.
-User mode does not use `cpu.weight`. See `ebpf/cgroup.go`, and `make test-weight`.
+See `ebpf/cgroup.go`, and `make test-weight`.
+
+Kernel mode always works like this. In user mode, BPF orders tasks like this if the userspace scheduler calls
+`EnableCgroupWeight` before it loads, which `SetPlugin` does for the default `gthulhu` plugin. User mode differs:
+
+- A waking task cannot take a CPU at once, as the userspace scheduler has to dispatch it first. BPF preempts the CPU when the
+  task wakes up, the userspace scheduler runs there, and then the task. That is about two more context switches, and a pause
+  of the Go runtime delays it.
+- The userspace scheduler picks slices and CPUs. A task at the end of its slice passes through it and cannot be picked
+  meanwhile, so shares are less exact.
+- Plugins can only put a task first (`Vtime` 0). It then goes before all weights, and weight does not preempt it. Levels 0-20
+  need `UpdatePriorityTaskWithPrio`.
+- Other plugins keep their own order and ignore `cpu.weight`, unless their scheduler calls `EnableCgroupWeight`.
 
 ## Building
 
