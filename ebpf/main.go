@@ -422,7 +422,7 @@ var (
 	priority_tasks      = bpf.Map[uint32, uint64]{Type: bpf.MapTypeHash, MaxEntries: maxEnqueuedTasks}
 	priority_tasks_prio = bpf.Map[uint32, uint32]{Type: bpf.MapTypeHash, MaxEntries: maxEnqueuedTasks}
 
-	// running_task holds the pid running on each CPU, or that of the priority task about to take it over.
+	// running_task holds the pid running on each CPU or, in kernel mode, that of the priority task about to take it over.
 	running_task = bpf.Map[int32, uint32]{Type: bpf.MapTypeArray, MaxEntries: maxCPUs}
 
 	cpu_ctx_stor    = bpf.Map[uint32, cpuCtx]{Type: bpf.MapTypePerCPUArray, MaxEntries: 1}
@@ -809,7 +809,13 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 
 	claimed := false
 	cpu := bpfKfuncScxBpfPickIdleCpu(p.CpusPtr, 0)
-	if cpu == errEBUSY {
+	if !kernel_mode {
+		// Userspace places the other tasks: only preempt what runs on p's previous CPU.
+		if cpu == errEBUSY {
+			cpu = prevCPU
+		}
+		claimed = cpu >= 0 && runningPriority(cpu) > taskPrio
+	} else if cpu == errEBUSY {
 		var found bool
 		if cpu, found = preemptibleCPU(p, prevCPU, taskPrio); found {
 			if claimed = claimCPU(cpu, pid, taskPrio); !claimed {
