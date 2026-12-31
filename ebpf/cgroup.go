@@ -26,6 +26,8 @@ import (
 const (
 	maxCgroups     = 16384 // tasks of further cgroups have only their nice weight
 	maxCgroupDepth = 16    // levels of the hierarchy that count, from the task's up
+	maxStarvedScan = 8     // tasks that serveStarved looks at
+	maxSyncPasses  = 32    // see syncContrib
 	defaultWeight  = 100
 	effectiveShift = 20 // effective weights are fixed-point numbers
 
@@ -127,13 +129,15 @@ func cgroupID(cgrp *bpfCoreCgroup) uint64 {
 
 // syncContrib brings what c adds to its parent's total in line with whether c is active, and reports whether that made the
 // parent active or inactive. Activations and deactivations race without a lock: each swaps in the new contribution and adds
-// the difference, so the parent's total always is the sum of its parts, and then looks again whether c is active.
+// the difference, so the parent's total always is the sum of its parts, and then looks again whether c is active or has a new
+// weight. It ends only when it finds nothing to change, or a stale contribution would stay until the next activation. Each
+// further pass takes another change at the same moment; maxSyncPasses is for the verifier.
 func syncContrib(c, parent *cgroupCtx) bool {
 	toggled := false
-	for i := 0; i < 2; i++ {
+	for i := 0; i < maxSyncPasses; i++ {
 		want := uint64(0)
 		if atomic.LoadUint64(&c.Total) != 0 {
-			want = c.Weight
+			want = atomic.LoadUint64(&c.Weight)
 		}
 		delta := want - atomic.SwapUint64(&c.Contrib, want)
 		if delta == 0 {
@@ -160,6 +164,12 @@ func add_weight(id, weight uint64) int32 {
 	if total != 0 && total != weight {
 		return 0 // c was active and still is
 	}
+	syncUp(c)
+	return 0
+}
+
+// syncUp brings the contributions of c and, as far as that makes them active or inactive, its ancestors up to date.
+func syncUp(c *cgroupCtx) {
 	for depth := 0; depth < maxCgroupDepth; depth++ {
 		parentID := c.ParentID
 		parent := cgroups.Lookup(&parentID)
@@ -168,7 +178,6 @@ func add_weight(id, weight uint64) int32 {
 		}
 		c = parent
 	}
-	return 0
 }
 
 // taskScale returns the scale of p from its effective weight.
@@ -215,11 +224,14 @@ func scale_in_cgroup(id uint64, taskWeight, uncounted uint32) uint64 {
 
 // scaleOf returns the scale for an effective weight, in 1<<effectiveShift.
 func scaleOf(effective uint64) uint64 {
+	if effective == 0 { // rounded down, for a very light task
+		return maxScale
+	}
 	scale := div(defaultWeight<<(effectiveShift+scaleShift), effective)
 	if scale == 0 {
 		return 1
 	}
-	if effective == 0 || scale > maxScale {
+	if scale > maxScale {
 		return maxScale
 	}
 	return scale
@@ -240,6 +252,9 @@ func rootWeight() uint64 {
 // averageScale returns the scale for which a task of nice 0 gets the share it would have if there were no cgroups. The
 // scheduler's time constants hold for it.
 func averageScale() uint64 {
+	if runnable_weight == 0 {
+		return scaleOne
+	}
 	return scaleOf(div(rootWeight()*(defaultWeight<<effectiveShift), runnable_weight))
 }
 
@@ -254,11 +269,10 @@ func div(a, b uint64) uint64 {
 // toVruntime converts CPU time to vruntime.
 func toVruntime(scale, ns uint64) uint64 { return ns * scale >> scaleShift }
 
-// maxVruntimeLead returns how far a lighter task's deadline may be ahead of the global vruntime. If heavier tasks keep all
-// CPUs busy, each has at most an equal part of all weight per CPU, so the global vruntime advances at least this much in
-// maxWeightWaitNs.
-func maxVruntimeLead() uint64 {
-	return div(maxWeightWaitNs*defaultWeight*nr_online_cpus, rootWeight())
+// maxVruntimeLead returns how far the deadline of a lighter task that can use the given number of CPUs may be ahead of the
+// global vruntime. If heavier tasks keep these CPUs busy, the global vruntime advances at least this much in maxWeightWaitNs.
+func maxVruntimeLead(cpus uint64) uint64 {
+	return div(maxWeightWaitNs*defaultWeight*cpus, rootWeight())
 }
 
 // charge adds the time a task ran since it started, or was last charged, to its vruntime. The global vruntime advances by
@@ -272,6 +286,32 @@ func charge(tctx *taskCtx, now uint64) {
 	tctx.Vruntime += vtime
 	tctx.AwakeVtime += vtime
 	atomic.AddUint64(&vtime_now, div(ran*defaultWeight, rootWeight()))
+}
+
+// advanceVtime brings the global vruntime up to v if it is behind. Others may charge to it at the same time.
+func advanceVtime(v uint64) {
+	for i := 0; i < 8; i++ {
+		now := atomic.LoadUint64(&vtime_now)
+		if !timeBefore(now, v) || atomic.CompareAndSwapUint64(&vtime_now, now, v) {
+			return
+		}
+	}
+}
+
+// dropDebt forgets that a task has run for more than its share, which one with priority level 0-9 may.
+func dropDebt(tctx *taskCtx) {
+	if now := vtime_now; timeBefore(now, tctx.Vruntime) {
+		tctx.Vruntime = now
+	}
+}
+
+// endBoost drops the debt from a task's last turn if it had priority level 0-9 then. It is for when the task goes on
+// without that level: its policy may be gone.
+func endBoost(tctx *taskCtx) {
+	if tctx.HadBoost {
+		tctx.HadBoost = false
+		dropDebt(tctx)
+	}
 }
 
 // deadlineOf returns the deadline of a task from its state: see task_deadline.
@@ -527,11 +567,12 @@ func nextDSQ(cpu int32) (dsqID, deadline, scale, burst uint64, ok bool) {
 func bpfKfuncScxBpfDsqMove(it *iterScxDsq, p *bpfCoreTaskStruct, dsqID, enqFlags uint64) bool
 func bpfKfuncScxBpfDispatchFromDsq(it *iterScxDsq, p *bpfCoreTaskStruct, dsqID, enqFlags uint64) bool
 
-// serveStarved looks at the last task of a DSQ, and reports whether it has waited for longer than maxWeightWaitNs and may
-// run on cpu. With move, which only ops.dispatch may ask for, it moves the task to the CPU's local DSQ first.
+// serveStarved looks at the last tasks of a DSQ, and reports whether one of them has waited for longer than maxWeightWaitNs
+// and may run on cpu. With move, which only ops.dispatch may ask for, it moves the task to the CPU's local DSQ first.
 //
 // This is for a light task that was queued when no heavy one was runnable: its deadline may then be out of reach, as it
-// stays what it was while the global vruntime slows down. Later ones are bounded by maxVruntimeLead, and so before it.
+// stays what it was while the global vruntime slows down. Later ones are bounded by maxVruntimeLead, and so before it. It looks at
+// more than one as the last may be new, or not allowed on cpu.
 func serveStarved(dsqID uint64, cpu int32, move bool) bool {
 	const scxDSQIterRev = 1 << 16
 	if bpfKfuncScxBpfDsqNrQueued(dsqID) == 0 {
@@ -540,18 +581,25 @@ func serveStarved(dsqID uint64, cpu int32, move bool) bool {
 	var it iterScxDsq
 	served := false
 	bpfKfuncBpfIterScxDsqNew(&it, dsqID, scxDSQIterRev)
-	if p := bpfKfuncBpfIterScxDsqNext(&it); p != nil {
-		tctx := task_ctx_stor.TaskStorageGet(unsafe.Pointer(p), nil, 0)
-		if tctx != nil && timeDelta(scxBpfNow(), tctx.QueuedAt) > maxWeightWaitNs && (dsqID != sharedDSQ ||
-			!isMigrationDisabled(p) && bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr)) {
-			if !move {
-				served = true
-			} else if bpf.KsymExists(bpfKfuncScxBpfDsqMove) {
-				served = bpfKfuncScxBpfDsqMove(&it, p, __SCX_DSQ_LOCAL, 0)
-			} else if bpf.KsymExists(bpfKfuncScxBpfDispatchFromDsq) { // before Linux 6.13
-				served = bpfKfuncScxBpfDispatchFromDsq(&it, p, __SCX_DSQ_LOCAL, 0)
-			}
+	now := scxBpfNow()
+	for i := 0; i < maxStarvedScan; i++ {
+		p := bpfKfuncBpfIterScxDsqNext(&it)
+		if p == nil {
+			break
 		}
+		tctx := task_ctx_stor.TaskStorageGet(unsafe.Pointer(p), nil, 0)
+		if tctx == nil || timeDelta(now, tctx.QueuedAt) <= maxWeightWaitNs || (dsqID == sharedDSQ &&
+			(isMigrationDisabled(p) || !bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr))) {
+			continue
+		}
+		if !move {
+			served = true
+		} else if bpf.KsymExists(bpfKfuncScxBpfDsqMove) {
+			served = bpfKfuncScxBpfDsqMove(&it, p, __SCX_DSQ_LOCAL, 0)
+		} else if bpf.KsymExists(bpfKfuncScxBpfDispatchFromDsq) { // before Linux 6.13
+			served = bpfKfuncScxBpfDispatchFromDsq(&it, p, __SCX_DSQ_LOCAL, 0)
+		}
+		break
 	}
 	bpfKfuncBpfIterScxDsqDestroy(&it)
 	return served
@@ -658,10 +706,7 @@ func goland_cgroup_set_weight(ctx unsafe.Pointer, cgrp *bpfCoreCgroup, weight ui
 	if c == nil {
 		return 0
 	}
-	c.Weight = uint64(weight)
-	parentID := c.ParentID
-	if parent := cgroups.Lookup(&parentID); parent != nil {
-		syncContrib(c, parent)
-	}
+	atomic.StoreUint64(&c.Weight, uint64(weight))
+	syncUp(c) // c may become active at the same time, and its parent with it
 	return 0
 }

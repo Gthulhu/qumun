@@ -231,6 +231,50 @@ func testCgroupWeight(t *testing.T, attach func(*testing.T, string) *core.Sched)
 		}
 	})
 
+	// While only one CPU is busy, the global vruntime advances slowly.
+	run("light tasks bound to a CPU wait for about a second", func(t *testing.T) {
+		light, heavy := newCgroup(t, cgroupRoot, "light", 1), newCgroup(t, cgroupRoot, "heavy", 10000)
+		var pinned unix.CPUSet
+		pinned.Set(0)
+		bind := func(c *cgroup) {
+			for _, p := range c.procs {
+				if err := unix.SchedSetaffinity(p.Pid, &pinned); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		light.spin(3)
+		bind(light)
+		heavy.spin(1)
+		bind(heavy)
+		time.Sleep(3 * time.Second)
+		turns := func() (n [3]int64) { // not the CPU time: some kernels do not show that of a very short turn
+			for i, p := range light.procs {
+				_, n[i] = schedstat(t, p.Pid)
+			}
+			return n
+		}
+		last, since := turns(), make([]time.Time, 3)
+		for i := range since {
+			since[i] = time.Now()
+		}
+		var longest time.Duration
+		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			now := time.Now()
+			for i, n := range turns() {
+				if n != last[i] {
+					last[i], since[i] = n, time.Now()
+				} else { // still waiting, however late this thread looks
+					longest = max(longest, now.Sub(since[i]))
+				}
+			}
+		}
+		t.Logf("a light task waited for at least %v", longest)
+		if longest > 1500*time.Millisecond {
+			t.Error("too long")
+		}
+	})
+
 	run("policy comes before weight", func(t *testing.T) {
 		light, heavy := newCgroup(t, cgroupRoot, "light", 10), newCgroup(t, cgroupRoot, "heavy", 1000)
 		light.spin(1)
@@ -422,6 +466,9 @@ func wantRatio(t *testing.T, used []time.Duration, want ...float64) {
 	for i := range used {
 		all += float64(used[i])
 		parts += want[i]
+	}
+	if all <= 0 { // the shares would be NaN, which passes any comparison below
+		t.Fatal("the cgroups used no CPU time")
 	}
 	for i := range used {
 		got, share := float64(used[i])/all, want[i]/parts

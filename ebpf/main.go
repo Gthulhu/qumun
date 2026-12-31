@@ -45,6 +45,7 @@ const (
 	runtimeThresholdNs   = 500000000 // THRESHOLD
 	priorityRunLimitNs   = 100 * nsecPerMsec
 	priorityActiveNs     = 1000 * nsecPerMsec
+	maxQueueRoundNs      = 1000 * nsecPerMsec // a fifth of the 5 s after which the kernel ejects the scheduler
 	starvationThreshNs   = starvationMs * nsecPerMsec / 10
 	taskCommLen          = 16
 	errENOMEM            = -12
@@ -231,9 +232,6 @@ var early_processing bool
 //go:section .rodata
 var default_slice uint64 = 20000000
 
-// priority_last_at is when a preemptive priority task was last dispatched.
-var priority_last_at uint64
-
 //go:section .rodata
 var builtin_idle bool // use the kernel's idle CPU selection
 
@@ -258,9 +256,9 @@ var max_time_watchdog bool = true
 //go:section .rodata
 var uei_dump_len uint32
 
-// Scheduler state and statistics, which userspace reads and, for nr_scheduled and nr_queued, writes. qumun's
-// userspace decodes .bss from its start as the C object lays it out, so the variables are declared in that order,
-// which TinyGo keeps, and nr_failed_dispatches, which no program uses, is kept by main.
+// Scheduler state and statistics, which userspace reads and, for nr_scheduled and nr_queued, writes, by name through the
+// skeleton. Their order in .bss is up to TinyGo and changes with the code. nr_failed_dispatches, which no program uses, is
+// kept by main.
 var (
 	nr_running            uint64
 	nr_queued             uint64 // tasks sent to userspace and not yet consumed
@@ -285,6 +283,7 @@ var (
 	usersched_last_preempt_at uint64
 	usersched_needed          uint32 // whether the userspace scheduler should run
 	nr_cpu_ids                uint64
+	priority_last_at          uint64 // when a preemptive priority task was last dispatched
 )
 
 // userExitInfo is struct user_exit_info, which the exit operation fills in for userspace.
@@ -426,8 +425,8 @@ var (
 	priority_tasks      = bpf.Map[uint32, uint64]{Type: bpf.MapTypeHash, MaxEntries: maxEnqueuedTasks}
 	priority_tasks_prio = bpf.Map[uint32, uint32]{Type: bpf.MapTypeHash, MaxEntries: maxEnqueuedTasks}
 
-	// running_task holds the pid running on each CPU.
-	running_task = bpf.Map[int32, uint32]{Type: bpf.MapTypeHash, MaxEntries: maxCPUs}
+	// running_task holds the pid running on each CPU or, in kernel mode, that of the priority task about to take it over.
+	running_task = bpf.Map[int32, uint32]{Type: bpf.MapTypeArray, MaxEntries: maxCPUs}
 
 	cpu_ctx_stor    = bpf.Map[uint32, cpuCtx]{Type: bpf.MapTypePerCPUArray, MaxEntries: 1}
 	task_ctx_stor   = bpf.Map[int32, taskCtx]{Type: bpf.MapTypeTaskStorage, MapFlags: bpf.FNoPrealloc}
@@ -465,6 +464,7 @@ type taskCtx struct {
 	InShared    bool // waits in the shared DSQ
 	Boosted     bool // the userspace scheduler puts it first
 	Claimed     bool // a CPU has been preempted for it, but it is still with the userspace scheduler
+	HadBoost    bool // had priority level 0-9, or was Boosted, when it last started
 }
 
 // userschedTimer is struct usersched_timer, the heartbeat that wakes the userspace scheduler.
@@ -798,7 +798,10 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 		if weighted() {
 			if tctx := tryLookupTaskCtx(p); tctx != nil {
 				tctx.Scale = taskScale(p, tctx)
+				endBoost(tctx)
 				vtime = tctx.Vruntime
+				// Not InShared: with its reduction, p can start before tasks that are behind it.
+				tctx.InShared, tctx.QueuedAt = false, scxBpfNow()
 			}
 		}
 		adjusted := vtime - calcVtimeReduction(taskPrio, vtime)
@@ -815,9 +818,26 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 		return true
 	}
 
+	claimed := false
 	cpu := bpfKfuncScxBpfPickIdleCpu(p.CpusPtr, 0)
-	if cpu == errEBUSY {
-		cpu = preemptibleCPU(p, prevCPU, taskPrio)
+	if !kernel_mode {
+		// Userspace places the other tasks: only preempt what runs on p's previous CPU.
+		if cpu == errEBUSY {
+			cpu = prevCPU
+		}
+		claimed = cpu >= 0 && runningPriority(cpu) > taskPrio
+	} else if cpu == errEBUSY {
+		var found bool
+		if cpu, found = preemptibleCPU(p, prevCPU, taskPrio); found {
+			if claimed = claimCPU(cpu, pid, taskPrio); !claimed {
+				// Another priority task was faster. Look once more.
+				if cpu, found = preemptibleCPU(p, prevCPU, taskPrio); found {
+					claimed = claimCPU(cpu, pid, taskPrio)
+				}
+			}
+		}
+	} else if cpu >= 0 {
+		claimed = claimCPU(cpu, pid, taskPrio)
 	}
 	if cpu < 0 {
 		return false
@@ -825,9 +845,7 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 	if weighted() {
 		if tctx := tryLookupTaskCtx(p); tctx != nil {
 			tctx.Scale = taskScale(p, tctx)
-			if timeBefore(vtime_now, tctx.Vruntime) {
-				tctx.Vruntime = vtime_now // no debt for running more than its share while it has priority
-			}
+			dropDebt(tctx)
 		}
 	}
 	priority_last_at = scxBpfNow()
@@ -835,16 +853,11 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 	if weighted() && takeDisplaced(cpu, pid) {
 		// The next task has been picked, but does not run yet: let it start, and preempt it then.
 		flags, kick = __SCX_ENQ_HEAD, __SCX_KICK_PREEMPT
-	} else if taskPrio >= runningPriority(cpu) {
+	} else if !claimed {
 		// Preempt only a task of strictly lower priority.
 		flags = __SCX_ENQ_HEAD
-	} else {
-		// p takes the CPU over. Record it now rather than when p starts, so that a priority task that wakes in
-		// between looks for another CPU instead of preempting p's.
-		running_task.Update(&cpu, &pid, bpf.Any)
-		if weighted() {
-			closeToWeight(cpu)
-		}
+	} else if weighted() {
+		closeToWeight(cpu)
 	}
 	scxBpfDsqInsert(p, __SCX_DSQ_LOCAL_ON|uint64(uint32(cpu)), prioSlice, flags)
 	atomic.AddUint64(dispatchCounter, 1)
@@ -872,17 +885,35 @@ func runningPriority(cpu int32) uint32 {
 	return priorityLevel(*pid)
 }
 
+// claimCPU reports whether pid, of level taskPrio, takes cpu over from a task of lower priority. It records that now rather
+// than when pid starts, so that a priority task that wakes in between looks for another CPU instead of preempting it. Of
+// several that try at once, one succeeds. If the CPU switches to another task before pid is in its local DSQ, the claim is
+// lost, and another priority task may still end up behind pid.
+func claimCPU(cpu int32, pid, taskPrio uint32) bool {
+	running := running_task.Lookup(&cpu)
+	if running == nil {
+		return false
+	}
+	old := atomic.LoadUint32(running)
+	return priorityLevel(old) > taskPrio && atomic.CompareAndSwapUint32(running, old, pid)
+}
+
 // preemptibleCPU returns the CPU where a task of level taskPrio should run when no CPU is idle: prevCPU if it runs a
 // task of lower priority, else the allowed CPU that runs the task of lowest priority. A local DSQ is not balanced
 // between CPUs, so waiting on prevCPU for a task of the same level would leave p there while other CPUs run tasks it
-// can preempt. If no CPU runs a task of lower priority, it returns prevCPU.
-func preemptibleCPU(p *bpfCoreTaskStruct, prevCPU int32, taskPrio uint32) int32 {
-	if p.NrCpusAllowed == 1 || runningPriority(prevCPU) > taskPrio {
-		return prevCPU
+// can preempt. If no CPU runs a task of lower priority, it returns prevCPU and false.
+func preemptibleCPU(p *bpfCoreTaskStruct, prevCPU int32, taskPrio uint32) (int32, bool) {
+	if p.NrCpusAllowed == 1 {
+		return prevCPU, runningPriority(prevCPU) > taskPrio
+	}
+	online := bpfKfuncScxBpfGetOnlineCpumask() // p.CpusPtr can have offline CPUs, where p would wait
+	if bpfKfuncBpfCpumaskTestCpu(uint32(prevCPU), online) && runningPriority(prevCPU) > taskPrio {
+		bpfKfuncScxBpfPutCpumask(online)
+		return prevCPU, true
 	}
 	best, bestPrio := prevCPU, taskPrio
 	for cpu := range bpf.For(0, int32(nr_cpu_ids)) {
-		if !bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr) {
+		if !bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr) || !bpfKfuncBpfCpumaskTestCpu(uint32(cpu), online) {
 			continue
 		}
 		if prio := runningPriority(cpu); prio > bestPrio {
@@ -892,7 +923,8 @@ func preemptibleCPU(p *bpfCoreTaskStruct, prevCPU int32, taskPrio uint32) int32 
 			}
 		}
 	}
-	return best
+	bpfKfuncScxBpfPutCpumask(online)
+	return best, bestPrio > taskPrio
 }
 
 // extendPriorityTask gives p, the task running on this CPU, another slice if it has used its own up and is a preemptive
@@ -914,10 +946,18 @@ func extendPriorityTask(p *bpfCoreTaskStruct) {
 		return
 	}
 	tctx := tryLookupTaskCtx(p)
-	if tctx == nil || scxBpfNow()-tctx.StartTs >= priorityRunLimitNs {
+	if tctx == nil {
 		return
 	}
-	p.Scx.Slice = *slice
+	ran := scxBpfNow() - tctx.StartTs
+	if ran >= priorityRunLimitNs {
+		return
+	}
+	if left := priorityRunLimitNs - ran; left < *slice {
+		p.Scx.Slice = left
+	} else {
+		p.Scx.Slice = *slice
+	}
 }
 
 func cpusShareCache(thisCPU, thatCPU int32) bool {
@@ -1063,9 +1103,7 @@ func insertDispatched(p *bpfCoreTaskStruct, task *dispatchedTaskCtx, dsq uint64,
 				slice = default_slice
 			}
 			if tctx.Boosted {
-				if timeBefore(vtime_now, tctx.Vruntime) {
-					tctx.Vruntime = vtime_now // no debt for running more than its share, as in handlePriorityTask
-				}
+				dropDebt(tctx)
 				deadline = 0
 			}
 			insertByWeight(p, tctx, dsq, cpu, slice, deadline, enqFlags, claimed || claim >= claimEqual)
@@ -1154,9 +1192,16 @@ func task_deadline(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) uint64 {
 	}
 	scale := taskScale(p, tctx)
 	tctx.Scale = scale
+	endBoost(tctx)
 	average := averageScale()
 	awakeMax := toVruntime(scale, slice_lag)
-	lead := maxVruntimeLead()
+	cpus := nr_online_cpus // that p can use: only these must be busy while it waits
+	if isPCPUTask(p) {
+		cpus = 1
+	} else if allowed := uint64(p.NrCpusAllowed); allowed < cpus {
+		cpus = allowed
+	}
+	lead := maxVruntimeLead(cpus)
 
 	// Scale the credit by the queue pressure, and give none when the queued work spans the starvation window.
 	if nrQueue*default_slice >= starvationThreshNs {
@@ -1202,17 +1247,20 @@ func task_deadline(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) uint64 {
 
 // fairSlice returns a time slice scaled by the number of waiting tasks, in kernel mode.
 func fairSlice(cpu int32, tctx *taskCtx) uint64 {
+	nrOwn := uint64(bpfKfuncScxBpfDsqNrQueued(cpuToDSQ(cpu)))
 	nrShared := uint64(bpfKfuncScxBpfDsqNrQueued(sharedDSQ))
-	nrWait := uint64(bpfKfuncScxBpfDsqNrQueued(cpuToDSQ(cpu))) + nrShared
 	slice := default_slice
 	// A task that has used a whole slice without sleeping gains nothing from switching more often, and the tasks that
-	// need the CPU soon preempt it. Yet however many wait, each gets its turn long before the kernel's watchdog acts.
+	// need the CPU soon preempt it. Yet however many wait in a DSQ, each gets its turn within about maxQueueRoundNs.
 	if tctx != nil && tctx.ExecRuntime >= default_slice && scxBpfNow()-priority_last_at < priorityActiveNs {
-		if limit := div(maxWeightWaitNs*nr_online_cpus, nrShared+1); slice > limit {
+		if limit := div(maxQueueRoundNs, nrOwn+1); slice > limit {
 			slice = limit
 		}
-	} else if nrWait > 1 {
-		slice = div(slice, nrWait)
+		if limit := div(maxQueueRoundNs*nr_online_cpus, nrShared+1); slice > limit {
+			slice = limit
+		}
+	} else if nrOwn+nrShared > 1 {
+		slice = div(slice, nrOwn+nrShared)
 	}
 	if slice < minSliceNs {
 		slice = minSliceNs
@@ -1685,12 +1733,11 @@ func goland_running(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 		// found an idle CPU tells nothing: it may be far ahead. Nor does one that ran while others, which may be further
 		// behind, were with the userspace scheduler.
 		if tctx.InShared && (kernel_mode || !userschedHasPendingTasks()) {
-			if v := deadlineOf(tctx) - toVruntime(tctx.Scale, slice_lag); timeBefore(vtime_now, v) {
-				vtime_now = v
-			}
+			advanceVtime(deadlineOf(tctx) - toVruntime(tctx.Scale, slice_lag))
 		}
 		tctx.InShared = false
-		publishRun(cpu, p, tctx, tctx.Boosted || priorityLevel(pid) < 10)
+		tctx.HadBoost = tctx.Boosted || priorityLevel(pid) < 10
+		publishRun(cpu, p, tctx, tctx.HadBoost)
 	}
 	return 0
 }
@@ -1906,7 +1953,8 @@ func goland_tick(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 	if tctx == nil {
 		return 0
 	}
-	if scxBpfNow()-tctx.StartTs > runtimeThresholdNs {
+	// An extension by weight charges what ran before to TurnNs and resets StartTs.
+	if tctx.TurnNs+scxBpfNow()-tctx.StartTs > runtimeThresholdNs {
 		bpfKfuncScxBpfKickCpu(int32(bpf.GetSmpProcessorID()), __SCX_KICK_PREEMPT)
 		bpf.Printk("pid: %d exceed the threshold\x00", uint64(p.Pid), 0, 0)
 	}

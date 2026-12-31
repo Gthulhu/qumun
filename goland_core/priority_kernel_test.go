@@ -3,10 +3,14 @@
 package core_test
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -49,9 +53,27 @@ func TestPriorityKernelMode(t *testing.T) {
 
 	attached := func(t *testing.T) { checkAttached(t, s) }
 
+	t.Run("reports its counters", func(t *testing.T) {
+		defer attached(t)
+		before, err := s.GetBssData()
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		after, err := s.GetBssData()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The timestamps and the global vruntime in .bss are far larger than any of these.
+		if after.Nr_online_cpus != uint64(cpus) || after.Nr_running > uint64(cpus) || after.Nr_queued != 0 ||
+			after.Nr_kernel_dispatches <= before.Nr_kernel_dispatches || after.Nr_kernel_dispatches > 1e7 {
+			t.Errorf("wrong counters with %d CPUs: %+v, then %+v", cpus, before, after)
+		}
+	})
+
 	const slice = uint64(5 * time.Millisecond)
-	// thread runs body on its own thread of priority level 1, first bound to cpu if cpu >= 0. The thread exits after.
-	thread := func(cpu int, body func()) <-chan struct{} {
+	// threadWith runs body on its own thread of priority level 1, first bound to cpu if cpu >= 0. The thread exits after.
+	threadWith := func(cpu int, slice uint64, body func()) <-chan struct{} {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -68,6 +90,7 @@ func TestPriorityKernelMode(t *testing.T) {
 		}()
 		return done
 	}
+	thread := func(cpu int, body func()) <-chan struct{} { return threadWith(cpu, slice, body) }
 
 	t.Run("outlives its slice", func(t *testing.T) {
 		defer attached(t)
@@ -128,6 +151,103 @@ func TestPriorityKernelMode(t *testing.T) {
 		}
 	})
 
+	// spinProcs returns n processes that always want the CPU, bound to cpu, and which the Go runtime does not interrupt. One
+	// shell forks them all, and they wait for the end of its input: otherwise the first ones delay the start of the others.
+	spinProcs := func(t *testing.T, cpu, n int) (pids []int) {
+		sh := exec.Command("sh", "-c", `exec 3<&0; for i in $(seq "$0"); do { read x <&3; while :; do :; done; } & echo $!; done; wait`, fmt.Sprint(n))
+		sh.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		in, _ := sh.StdinPipe()
+		out, err := sh.StdoutPipe()
+		if err == nil {
+			err = sh.Start()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { syscall.Kill(-sh.Process.Pid, syscall.SIGKILL); sh.Wait() })
+		var set unix.CPUSet
+		set.Set(cpu)
+		for range n {
+			var pid int
+			if _, err = fmt.Fscan(out, &pid); err == nil {
+				err = unix.SchedSetaffinity(pid, &set)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			pids = append(pids, pid)
+		}
+		in.Close()
+		return pids
+	}
+
+	t.Run("keeps the CPU for at most the limit", func(t *testing.T) {
+		defer attached(t)
+		hog := spinProcs(t, 0, 2)[0]
+		if err := s.UpdatePriorityTaskWithPrio(uint32(hog), uint64(80*time.Millisecond), 1); err != nil {
+			t.Fatal(err)
+		}
+		defer s.RemovePriorityTask(uint32(hog))
+		var longest, turns int64
+		<-thread(-1, func() {
+			var from, turn int64
+			for end := monotonic() + int64(8*time.Second); monotonic() < end; sleepThread(2 * time.Millisecond) {
+				ran, n := schedstat(t, hog)
+				if n != turn {
+					from, turn = ran, n
+					turns++
+				}
+				longest = max(longest, ran-from) // too little if it started its turn long before, but never too much
+			}
+		})
+		t.Logf("a priority task with slices of 80 ms ran for %v at most in %d turns", time.Duration(longest), turns)
+		if longest > int64(130*time.Millisecond) { // two slices are 160 ms
+			t.Error("the limit is 100 ms")
+		}
+		if longest < int64(70*time.Millisecond) {
+			t.Error("it never got a whole slice")
+		}
+	})
+
+	// With full slices of 20 ms, a turn of all would take 6 s, and the kernel ejects the scheduler after 5 s.
+	t.Run("gives every task of a long queue its turn", func(t *testing.T) {
+		defer attached(t)
+		workers := spinProcs(t, 1, 300)
+		ran := func() []int64 {
+			var times []int64
+			for _, pid := range workers {
+				ns, _ := schedstat(t, pid)
+				times = append(times, ns)
+			}
+			return times
+		}
+		var done atomic.Bool
+		priority := thread(0, func() { // on another CPU
+			for !done.Load() {
+				spinCPU(time.Millisecond)
+				sleepThread(50 * time.Millisecond)
+			}
+		})
+		defer func() { done.Store(true); <-priority }()
+		for start := time.Now(); time.Since(start) < 40*time.Second; time.Sleep(100 * time.Millisecond) {
+			if slices.Min(ran()) > int64(25*time.Millisecond) {
+				break // each has used a whole slice, and gets full ones from now on
+			}
+		}
+		before := ran()
+		time.Sleep(4 * time.Second)
+		waiting := 0
+		for i, after := range ran() {
+			if after == before[i] {
+				waiting++
+			}
+		}
+		t.Logf("%d of %d tasks bound to a CPU did not run for 4 s", waiting, len(workers))
+		if waiting != 0 {
+			t.Error("too long")
+		}
+	})
+
 	t.Run("does not starve a pinned task", func(t *testing.T) {
 		defer attached(t)
 		var laps atomic.Int64
@@ -183,6 +303,19 @@ func checkAttached(t *testing.T, s *core.Sched) {
 		uei, err := s.GetUeiData()
 		t.Fatalf("the kernel ejected the scheduler: %s: %s (%v)", uei.GetReason(), uei.GetMessage(), err)
 	}
+}
+
+// schedstat returns the CPU time that pid has used, in nanoseconds, and how often it got a CPU.
+func schedstat(t *testing.T, pid int) (ran, turns int64) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/schedstat", pid))
+	if err == nil {
+		var waited int64
+		_, err = fmt.Sscan(string(b), &ran, &waited, &turns)
+	}
+	if err != nil {
+		t.Error(err)
+	}
+	return
 }
 
 func monotonic() int64 { return clockNs(unix.CLOCK_MONOTONIC) }
