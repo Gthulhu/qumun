@@ -422,8 +422,8 @@ var (
 	priority_tasks      = bpf.Map[uint32, uint64]{Type: bpf.MapTypeHash, MaxEntries: maxEnqueuedTasks}
 	priority_tasks_prio = bpf.Map[uint32, uint32]{Type: bpf.MapTypeHash, MaxEntries: maxEnqueuedTasks}
 
-	// running_task holds the pid running on each CPU.
-	running_task = bpf.Map[int32, uint32]{Type: bpf.MapTypeHash, MaxEntries: maxCPUs}
+	// running_task holds the pid running on each CPU, or that of the priority task about to take it over.
+	running_task = bpf.Map[int32, uint32]{Type: bpf.MapTypeArray, MaxEntries: maxCPUs}
 
 	cpu_ctx_stor    = bpf.Map[uint32, cpuCtx]{Type: bpf.MapTypePerCPUArray, MaxEntries: 1}
 	task_ctx_stor   = bpf.Map[int32, taskCtx]{Type: bpf.MapTypeTaskStorage, MapFlags: bpf.FNoPrealloc}
@@ -802,22 +802,29 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 		return true
 	}
 
+	claimed := false
 	cpu := bpfKfuncScxBpfPickIdleCpu(p.CpusPtr, 0)
 	if cpu == errEBUSY {
-		cpu = preemptibleCPU(p, prevCPU, taskPrio)
+		var found bool
+		if cpu, found = preemptibleCPU(p, prevCPU, taskPrio); found {
+			if claimed = claimCPU(cpu, pid, taskPrio); !claimed {
+				// Another priority task was faster. Look once more.
+				if cpu, found = preemptibleCPU(p, prevCPU, taskPrio); found {
+					claimed = claimCPU(cpu, pid, taskPrio)
+				}
+			}
+		}
+	} else if cpu >= 0 {
+		claimed = claimCPU(cpu, pid, taskPrio)
 	}
 	if cpu < 0 {
 		return false
 	}
 	priority_last_at = scxBpfNow()
 	flags := __SCX_ENQ_PREEMPT
-	if taskPrio >= runningPriority(cpu) {
+	if !claimed {
 		// Preempt only a task of strictly lower priority.
 		flags = __SCX_ENQ_HEAD
-	} else {
-		// p takes the CPU over. Record it now rather than when p starts, so that a priority task that wakes in
-		// between looks for another CPU instead of preempting p's.
-		running_task.Update(&cpu, &pid, bpf.Any)
 	}
 	scxBpfDsqInsert(p, __SCX_DSQ_LOCAL_ON|uint64(uint32(cpu)), prioSlice, flags)
 	atomic.AddUint64(dispatchCounter, 1)
@@ -845,17 +852,35 @@ func runningPriority(cpu int32) uint32 {
 	return priorityLevel(*pid)
 }
 
+// claimCPU reports whether pid, of level taskPrio, takes cpu over from a task of lower priority. It records that now rather
+// than when pid starts, so that a priority task that wakes in between looks for another CPU instead of preempting it. Of
+// several that try at once, one succeeds. If the CPU switches to another task before pid is in its local DSQ, the claim is
+// lost, and another priority task may still end up behind pid.
+func claimCPU(cpu int32, pid, taskPrio uint32) bool {
+	running := running_task.Lookup(&cpu)
+	if running == nil {
+		return false
+	}
+	old := atomic.LoadUint32(running)
+	return priorityLevel(old) > taskPrio && atomic.CompareAndSwapUint32(running, old, pid)
+}
+
 // preemptibleCPU returns the CPU where a task of level taskPrio should run when no CPU is idle: prevCPU if it runs a
 // task of lower priority, else the allowed CPU that runs the task of lowest priority. A local DSQ is not balanced
 // between CPUs, so waiting on prevCPU for a task of the same level would leave p there while other CPUs run tasks it
-// can preempt. If no CPU runs a task of lower priority, it returns prevCPU.
-func preemptibleCPU(p *bpfCoreTaskStruct, prevCPU int32, taskPrio uint32) int32 {
-	if p.NrCpusAllowed == 1 || runningPriority(prevCPU) > taskPrio {
-		return prevCPU
+// can preempt. If no CPU runs a task of lower priority, it returns prevCPU and false.
+func preemptibleCPU(p *bpfCoreTaskStruct, prevCPU int32, taskPrio uint32) (int32, bool) {
+	if p.NrCpusAllowed == 1 {
+		return prevCPU, runningPriority(prevCPU) > taskPrio
+	}
+	online := bpfKfuncScxBpfGetOnlineCpumask() // p.CpusPtr can have offline CPUs, where p would wait
+	if bpfKfuncBpfCpumaskTestCpu(uint32(prevCPU), online) && runningPriority(prevCPU) > taskPrio {
+		bpfKfuncScxBpfPutCpumask(online)
+		return prevCPU, true
 	}
 	best, bestPrio := prevCPU, taskPrio
 	for cpu := range bpf.For(0, int32(nr_cpu_ids)) {
-		if !bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr) {
+		if !bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr) || !bpfKfuncBpfCpumaskTestCpu(uint32(cpu), online) {
 			continue
 		}
 		if prio := runningPriority(cpu); prio > bestPrio {
@@ -865,7 +890,8 @@ func preemptibleCPU(p *bpfCoreTaskStruct, prevCPU int32, taskPrio uint32) int32 
 			}
 		}
 	}
-	return best
+	bpfKfuncScxBpfPutCpumask(online)
+	return best, bestPrio > taskPrio
 }
 
 // extendPriorityTask gives p, the task running on this CPU, another slice if it has used its own up and is a preemptive
