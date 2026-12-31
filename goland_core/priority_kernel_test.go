@@ -164,6 +164,48 @@ func TestPriorityKernelMode(t *testing.T) {
 		}
 	})
 
+	// With full slices of 20 ms, a turn of all would take longer than the 5 s after which the kernel ejects the scheduler.
+	t.Run("gives every task of a long queue its turn", func(t *testing.T) {
+		defer attached(t)
+		const workers = 300
+		var laps [workers]atomic.Int64
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		for i := range laps {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runtime.LockOSThread() // and exit with it: it stays bound to the CPU
+				setAffinity(t, 1)
+				for !stop.Load() {
+					laps[i].Add(1)
+				}
+			}()
+		}
+		<-thread(0, func() { // a priority task on another CPU
+			for end := monotonic() + int64(25*time.Second); monotonic() < end && !s.Stopped(); {
+				spinCPU(time.Millisecond)
+				sleepThread(50 * time.Millisecond)
+			}
+		})
+		var before [workers]int64
+		for i := range laps {
+			before[i] = laps[i].Load()
+		}
+		time.Sleep(4 * time.Second)
+		waiting := 0
+		for i := range laps {
+			if laps[i].Load() == before[i] {
+				waiting++
+			}
+		}
+		stop.Store(true)
+		wg.Wait()
+		if waiting != 0 {
+			t.Errorf("%d of %d tasks bound to a CPU did not run for 4 s", waiting, workers)
+		}
+	})
+
 	t.Run("does not starve a pinned task", func(t *testing.T) {
 		defer attached(t)
 		var laps atomic.Int64

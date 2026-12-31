@@ -45,6 +45,7 @@ const (
 	runtimeThresholdNs   = 500000000 // THRESHOLD
 	priorityRunLimitNs   = 100 * nsecPerMsec
 	priorityActiveNs     = 1000 * nsecPerMsec
+	maxQueueRoundNs      = 1000 * nsecPerMsec // a fifth of the 5 s after which the kernel ejects the scheduler
 	starvationThreshNs   = starvationMs * nsecPerMsec / 10
 	taskCommLen          = 16
 	errENOMEM            = -12
@@ -1109,12 +1110,21 @@ func taskDeadline(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) uint64 {
 
 // taskSlice returns a time slice scaled by p's weight and the number of waiting tasks, in kernel mode.
 func taskSlice(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) uint64 {
+	nrOwn := uint64(bpfKfuncScxBpfDsqNrQueued(cpuToDSQ(cpu)))
+	nrShared := uint64(bpfKfuncScxBpfDsqNrQueued(sharedDSQ))
 	// A task that has used a whole slice without sleeping gains nothing from switching more often, and the tasks that
-	// need the CPU soon preempt it.
-	if tctx != nil && tctx.AwakeVtime >= default_slice && scxBpfNow()-priority_last_at < priorityActiveNs {
-		return scaleByTaskWeight(p, default_slice)
+	// need the CPU soon preempt it. Yet however many wait in a DSQ, each gets its turn within about maxQueueRoundNs.
+	if tctx != nil && tctx.ExecRuntime >= default_slice && scxBpfNow()-priority_last_at < priorityActiveNs {
+		slice := scaleByTaskWeight(p, default_slice)
+		if limit := maxQueueRoundNs / (nrOwn + 1); slice > limit {
+			slice = limit
+		}
+		if limit := maxQueueRoundNs * nr_online_cpus / (nrShared + 1); slice > limit {
+			slice = limit
+		}
+		return slice
 	}
-	nrWait := uint64(bpfKfuncScxBpfDsqNrQueued(cpuToDSQ(cpu))) + uint64(bpfKfuncScxBpfDsqNrQueued(sharedDSQ))
+	nrWait := nrOwn + nrShared
 	if nrWait < 1 {
 		nrWait = 1
 	}
