@@ -330,6 +330,9 @@ func wantRatio(t *testing.T, used []time.Duration, want ...float64) {
 		all += float64(used[i])
 		parts += want[i]
 	}
+	if all <= 0 { // the shares would be NaN, which passes any comparison below
+		t.Fatal("the cgroups used no CPU time")
+	}
 	for i := range used {
 		got, share := float64(used[i])/all, want[i]/parts
 		t.Logf("cgroup %d: %5.1f%% of the CPU time, want %5.1f%%", i, 100*got, 100*share)
