@@ -5,6 +5,7 @@ package core_test
 import (
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -86,8 +87,8 @@ func TestPriorityKernelMode(t *testing.T) {
 	})
 
 	const slice = uint64(5 * time.Millisecond)
-	// thread runs body on its own thread of priority level 1, first bound to cpu if cpu >= 0. The thread exits after.
-	thread := func(cpu int, body func()) <-chan struct{} {
+	// threadWith runs body on its own thread of priority level 1, first bound to cpu if cpu >= 0. The thread exits after.
+	threadWith := func(cpu int, slice uint64, body func()) <-chan struct{} {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -104,6 +105,7 @@ func TestPriorityKernelMode(t *testing.T) {
 		}()
 		return done
 	}
+	thread := func(cpu int, body func()) <-chan struct{} { return threadWith(cpu, slice, body) }
 
 	t.Run("outlives its slice", func(t *testing.T) {
 		defer attached(t)
@@ -165,6 +167,41 @@ func TestPriorityKernelMode(t *testing.T) {
 	})
 
 	// With full slices of 20 ms, a turn of all would take longer than the 5 s after which the kernel ejects the scheduler.
+	t.Run("keeps the CPU for at most the limit", func(t *testing.T) {
+		defer attached(t)
+		var hogDone atomic.Bool
+		var gaps []int64 // when the task beside the priority task did not run
+		peer := make(chan struct{})
+		go func() {
+			defer close(peer)
+			runtime.LockOSThread()
+			setAffinity(t, 0)
+			for last := monotonic(); !hogDone.Load(); {
+				now := monotonic()
+				if gap := now - last; gap > int64(60*time.Millisecond) {
+					gaps = append(gaps, gap)
+				}
+				last = now
+			}
+		}()
+		<-threadWith(0, uint64(80*time.Millisecond), func() {
+			sleepThread(10 * time.Millisecond)
+			spinWall(5 * time.Second)
+		})
+		hogDone.Store(true)
+		<-peer
+		if len(gaps) < 3 {
+			t.Fatalf("the peer waited only %d times", len(gaps))
+		}
+		slices.Sort(gaps)
+		// Two slices of 80 ms are 160 ms. Batch tasks of the shared queue may run between the priority task and the peer.
+		shortest := time.Duration(gaps[0])
+		t.Logf("%d waits of %v to %v, median %v", len(gaps), shortest, time.Duration(gaps[len(gaps)-1]), time.Duration(gaps[len(gaps)/2]))
+		if shortest > 130*time.Millisecond {
+			t.Errorf("a priority task ran for %v at least, the limit is 100 ms", shortest)
+		}
+	})
+
 	t.Run("gives every task of a long queue its turn", func(t *testing.T) {
 		defer attached(t)
 		const workers = 300

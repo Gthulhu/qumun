@@ -887,10 +887,18 @@ func extendPriorityTask(p *bpfCoreTaskStruct) {
 		return
 	}
 	tctx := tryLookupTaskCtx(p)
-	if tctx == nil || scxBpfNow()-tctx.StartTs >= priorityRunLimitNs {
+	if tctx == nil {
 		return
 	}
-	p.Scx.Slice = *slice
+	ran := scxBpfNow() - tctx.StartTs
+	if ran >= priorityRunLimitNs {
+		return
+	}
+	if left := priorityRunLimitNs - ran; left < *slice {
+		p.Scx.Slice = left
+	} else {
+		p.Scx.Slice = *slice
+	}
 }
 
 func cpusShareCache(thisCPU, thatCPU int32) bool {
