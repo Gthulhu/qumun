@@ -273,6 +273,32 @@ func charge(tctx *taskCtx, now uint64) {
 	atomic.AddUint64(&vtime_now, div(ran*defaultWeight, rootWeight()))
 }
 
+// advanceVtime brings the global vruntime up to v if it is behind. Others may charge to it at the same time.
+func advanceVtime(v uint64) {
+	for i := 0; i < 8; i++ {
+		now := atomic.LoadUint64(&vtime_now)
+		if !timeBefore(now, v) || atomic.CompareAndSwapUint64(&vtime_now, now, v) {
+			return
+		}
+	}
+}
+
+// dropDebt forgets that a task has run for more than its share, which one with priority level 0-9 may.
+func dropDebt(tctx *taskCtx) {
+	if now := vtime_now; timeBefore(now, tctx.Vruntime) {
+		tctx.Vruntime = now
+	}
+}
+
+// endBoost drops the debt from a task's last turn if it had priority level 0-9 then. It is for when the task goes on
+// without that level: its policy may be gone.
+func endBoost(tctx *taskCtx) {
+	if tctx.Boosted {
+		tctx.Boosted = false
+		dropDebt(tctx)
+	}
+}
+
 // deadlineOf returns the deadline of a task from its state: see task_deadline.
 func deadlineOf(tctx *taskCtx) uint64 {
 	awake := tctx.AwakeVtime
@@ -341,6 +367,7 @@ func takeDisplaced(cpu int32, pid uint32) bool {
 // recharge charges p, which keeps running on cpu, and brings its scale and what others see up to date.
 func recharge(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) {
 	charge(tctx, scxBpfNow())
+	endBoost(tctx)
 	tctx.Scale = taskScale(p, tctx)
 	publishRun(cpu, p, tctx, false)
 }

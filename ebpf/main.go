@@ -459,6 +459,7 @@ type taskCtx struct {
 	RunWeight   uint64 // with which weight; 0 while it sleeps
 	QueuedAt    uint64
 	InShared    bool // waits in the shared DSQ
+	Boosted     bool // had priority level 0-9 when it last started
 }
 
 // userschedTimer is struct usersched_timer, the heartbeat that wakes the userspace scheduler.
@@ -790,7 +791,10 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 		if kernel_mode {
 			if tctx := tryLookupTaskCtx(p); tctx != nil {
 				tctx.Scale = taskScale(p, tctx)
+				endBoost(tctx)
 				vtime = tctx.Vruntime
+				// Not InShared: with its reduction, p can start before tasks that are behind it.
+				tctx.InShared, tctx.QueuedAt = false, scxBpfNow()
 			}
 		}
 		adjusted := vtime - calcVtimeReduction(taskPrio, vtime)
@@ -834,9 +838,7 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 	if kernel_mode {
 		if tctx := tryLookupTaskCtx(p); tctx != nil {
 			tctx.Scale = taskScale(p, tctx)
-			if timeBefore(vtime_now, tctx.Vruntime) {
-				tctx.Vruntime = vtime_now // no debt for running more than its share while it has priority
-			}
+			dropDebt(tctx)
 		}
 	}
 	priority_last_at = scxBpfNow()
@@ -1154,6 +1156,7 @@ func task_deadline(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) uint64 {
 	}
 	scale := taskScale(p, tctx)
 	tctx.Scale = scale
+	endBoost(tctx)
 	average := averageScale()
 	awakeMax := toVruntime(scale, slice_lag)
 	lead := maxVruntimeLead()
@@ -1613,12 +1616,11 @@ func goland_running(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 		// earliest deadline of the shared DSQ, so the other long-running tasks in it are not behind this. A task that
 		// found an idle CPU tells nothing: it may be far ahead.
 		if tctx.InShared {
-			if v := deadlineOf(tctx) - toVruntime(tctx.Scale, slice_lag); timeBefore(vtime_now, v) {
-				vtime_now = v
-			}
+			advanceVtime(deadlineOf(tctx) - toVruntime(tctx.Scale, slice_lag))
 		}
 		tctx.InShared = false
-		publishRun(cpu, p, tctx, priorityLevel(pid) < 10)
+		tctx.Boosted = priorityLevel(pid) < 10
+		publishRun(cpu, p, tctx, tctx.Boosted)
 	}
 	return 0
 }
@@ -1824,7 +1826,8 @@ func goland_tick(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 	if tctx == nil {
 		return 0
 	}
-	if scxBpfNow()-tctx.StartTs > runtimeThresholdNs {
+	// In kernel mode, an extension by weight charges what ran before to TurnNs and resets StartTs.
+	if tctx.TurnNs+scxBpfNow()-tctx.StartTs > runtimeThresholdNs {
 		bpfKfuncScxBpfKickCpu(int32(bpf.GetSmpProcessorID()), __SCX_KICK_PREEMPT)
 		bpf.Printk("pid: %d exceed the threshold\x00", uint64(p.Pid), 0, 0)
 	}
