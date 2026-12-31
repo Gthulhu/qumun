@@ -167,22 +167,29 @@ func TestCgroupWeightKernelMode(t *testing.T) {
 		heavy.spin(1)
 		bind(heavy)
 		time.Sleep(3 * time.Second)
-		last, since := light.taskTimes(), make([]time.Time, 3)
+		turns := func() (n [3]int64) { // not the CPU time: some kernels do not show that of a very short turn
+			for i, p := range light.procs {
+				_, n[i] = schedstat(t, p.Pid)
+			}
+			return n
+		}
+		last, since := turns(), make([]time.Time, 3)
 		for i := range since {
 			since[i] = time.Now()
 		}
 		var longest time.Duration
 		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 			now := time.Now()
-			for i, ran := range light.taskTimes() {
-				longest = max(longest, now.Sub(since[i]))
-				if ran != last[i] {
-					last[i], since[i] = ran, now
+			for i, n := range turns() {
+				if n != last[i] {
+					last[i], since[i] = n, time.Now()
+				} else { // still waiting, however late this thread looks
+					longest = max(longest, now.Sub(since[i]))
 				}
 			}
 		}
-		t.Logf("a light task waited for %v at most", longest)
-		if longest > 2*time.Second {
+		t.Logf("a light task waited for at least %v", longest)
+		if longest > 1500*time.Millisecond {
 			t.Error("too long")
 		}
 	})
