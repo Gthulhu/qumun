@@ -6,8 +6,6 @@
 package core
 
 import (
-	"bytes"
-	"encoding/binary"
 	"fmt"
 	"sync/atomic"
 	"unsafe"
@@ -94,20 +92,24 @@ type BssMap struct {
 	*bpf.BPFMap
 }
 
+// GetBssData returns the BPF scheduler's counters. It reads each by name through the skeleton, as the order in which
+// TinyGo lays the variables out in .bss changes with the code that uses them.
 func (s *Sched) GetBssData() (BssData, error) {
 	if s.bss == nil {
 		return BssData{}, fmt.Errorf("BssMap is nil")
 	}
-	i := 0
-	b, err := s.bss.BPFMap.GetValue(unsafe.Pointer(&i))
-	if err != nil {
-		return BssData{}, err
-	}
-	var bss BssData
-	buff := bytes.NewBuffer(b)
-	err = binary.Read(buff, binary.LittleEndian, &bss)
-	if err != nil {
-		return BssData{}, err
-	}
-	return bss, nil
+	bss := C.global_obj.bss
+	return BssData{
+		Nr_running:            schedbridge.LoadUint64(unsafe.Pointer(&bss.nr_running)),
+		Nr_queued:             schedbridge.LoadUint64(unsafe.Pointer(&bss.nr_queued)),
+		Nr_scheduled:          schedbridge.LoadUint64(unsafe.Pointer(&bss.nr_scheduled)),
+		Nr_online_cpus:        schedbridge.LoadUint64(unsafe.Pointer(&bss.nr_online_cpus)),
+		Usersched_last_run_at: schedbridge.LoadUint64(unsafe.Pointer(&bss.usersched_last_run_at)),
+		Nr_user_dispatches:    schedbridge.LoadUint64(unsafe.Pointer(&bss.nr_user_dispatches)),
+		Nr_kernel_dispatches:  schedbridge.LoadUint64(unsafe.Pointer(&bss.nr_kernel_dispatches)),
+		Nr_cancel_dispatches:  schedbridge.LoadUint64(unsafe.Pointer(&bss.nr_cancel_dispatches)),
+		Nr_bounce_dispatches:  schedbridge.LoadUint64(unsafe.Pointer(&bss.nr_bounce_dispatches)),
+		Nr_failed_dispatches:  schedbridge.LoadUint64(unsafe.Pointer(&bss.nr_failed_dispatches)),
+		Nr_sched_congested:    schedbridge.LoadUint64(unsafe.Pointer(&bss.nr_sched_congested)),
+	}, nil
 }
