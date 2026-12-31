@@ -67,6 +67,24 @@ func TestPriorityKernelMode(t *testing.T) {
 		}
 	}
 
+	t.Run("reports its counters", func(t *testing.T) {
+		defer attached(t)
+		before, err := s.GetBssData()
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		after, err := s.GetBssData()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The timestamps and the global vruntime in .bss are far larger than any of these.
+		if after.Nr_online_cpus != uint64(cpus) || after.Nr_running > uint64(cpus) || after.Nr_queued != 0 ||
+			after.Nr_kernel_dispatches <= before.Nr_kernel_dispatches || after.Nr_kernel_dispatches > 1e7 {
+			t.Errorf("wrong counters with %d CPUs: %+v, then %+v", cpus, before, after)
+		}
+	})
+
 	const slice = uint64(5 * time.Millisecond)
 	// thread runs body on its own thread of priority level 1, first bound to cpu if cpu >= 0. The thread exits after.
 	thread := func(cpu int, body func()) <-chan struct{} {

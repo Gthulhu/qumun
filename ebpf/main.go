@@ -231,9 +231,6 @@ var early_processing bool
 //go:section .rodata
 var default_slice uint64 = 20000000
 
-// priority_last_at is when a preemptive priority task was last dispatched.
-var priority_last_at uint64
-
 //go:section .rodata
 var builtin_idle bool // use the kernel's idle CPU selection
 
@@ -255,9 +252,9 @@ var max_time_watchdog bool = true
 //go:section .rodata
 var uei_dump_len uint32
 
-// Scheduler state and statistics, which userspace reads and, for nr_scheduled and nr_queued, writes. qumun's
-// userspace decodes .bss from its start as the C object lays it out, so the variables are declared in that order,
-// which TinyGo keeps, and nr_failed_dispatches, which no program uses, is kept by main.
+// Scheduler state and statistics, which userspace reads and, for nr_scheduled and nr_queued, writes, by name through the
+// skeleton. Their order in .bss is up to TinyGo and changes with the code. nr_failed_dispatches, which no program uses, is
+// kept by main.
 var (
 	nr_running            uint64
 	nr_queued             uint64 // tasks sent to userspace and not yet consumed
@@ -282,6 +279,7 @@ var (
 	usersched_last_preempt_at uint64
 	usersched_needed          uint32 // whether the userspace scheduler should run
 	nr_cpu_ids                uint64
+	priority_last_at          uint64 // when a preemptive priority task was last dispatched
 )
 
 // userExitInfo is struct user_exit_info, which the exit operation fills in for userspace.
