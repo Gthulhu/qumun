@@ -3,11 +3,14 @@
 package core_test
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -148,80 +151,100 @@ func TestPriorityKernelMode(t *testing.T) {
 		}
 	})
 
-	// With full slices of 20 ms, a turn of all would take longer than the 5 s after which the kernel ejects the scheduler.
+	// spinProcs returns n processes that always want the CPU, bound to cpu, and which the Go runtime does not interrupt. One
+	// shell forks them all, and they wait for the end of its input: otherwise the first ones delay the start of the others.
+	spinProcs := func(t *testing.T, cpu, n int) (pids []int) {
+		sh := exec.Command("sh", "-c", `exec 3<&0; for i in $(seq "$0"); do { read x <&3; while :; do :; done; } & echo $!; done; wait`, fmt.Sprint(n))
+		sh.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		in, _ := sh.StdinPipe()
+		out, err := sh.StdoutPipe()
+		if err == nil {
+			err = sh.Start()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { syscall.Kill(-sh.Process.Pid, syscall.SIGKILL); sh.Wait() })
+		var set unix.CPUSet
+		set.Set(cpu)
+		for range n {
+			var pid int
+			if _, err = fmt.Fscan(out, &pid); err == nil {
+				err = unix.SchedSetaffinity(pid, &set)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			pids = append(pids, pid)
+		}
+		in.Close()
+		return pids
+	}
+
 	t.Run("keeps the CPU for at most the limit", func(t *testing.T) {
 		defer attached(t)
-		var hogDone atomic.Bool
-		var gaps []int64 // when the task beside the priority task did not run
-		peer := make(chan struct{})
-		go func() {
-			defer close(peer)
-			runtime.LockOSThread()
-			setAffinity(t, 0)
-			for last := monotonic(); !hogDone.Load(); {
-				now := monotonic()
-				if gap := now - last; gap > int64(60*time.Millisecond) {
-					gaps = append(gaps, gap)
-				}
-				last = now
-			}
-		}()
-		<-threadWith(0, uint64(80*time.Millisecond), func() {
-			sleepThread(10 * time.Millisecond)
-			spinWall(5 * time.Second)
-		})
-		hogDone.Store(true)
-		<-peer
-		if len(gaps) < 3 {
-			t.Fatalf("the peer waited only %d times", len(gaps))
+		hog := spinProcs(t, 0, 2)[0]
+		if err := s.UpdatePriorityTaskWithPrio(uint32(hog), uint64(80*time.Millisecond), 1); err != nil {
+			t.Fatal(err)
 		}
-		slices.Sort(gaps)
-		// Two slices of 80 ms are 160 ms. Batch tasks of the shared queue may run between the priority task and the peer.
-		shortest := time.Duration(gaps[0])
-		t.Logf("%d waits of %v to %v, median %v", len(gaps), shortest, time.Duration(gaps[len(gaps)-1]), time.Duration(gaps[len(gaps)/2]))
-		if shortest > 130*time.Millisecond {
-			t.Errorf("a priority task ran for %v at least, the limit is 100 ms", shortest)
+		defer s.RemovePriorityTask(uint32(hog))
+		var longest, turns int64
+		<-thread(-1, func() {
+			var from, turn int64
+			for end := monotonic() + int64(8*time.Second); monotonic() < end; sleepThread(2 * time.Millisecond) {
+				ran, n := schedstat(t, hog)
+				if n != turn {
+					from, turn = ran, n
+					turns++
+				}
+				longest = max(longest, ran-from) // too little if it started its turn long before, but never too much
+			}
+		})
+		t.Logf("a priority task with slices of 80 ms ran for %v at most in %d turns", time.Duration(longest), turns)
+		if longest > int64(130*time.Millisecond) { // two slices are 160 ms
+			t.Error("the limit is 100 ms")
+		}
+		if longest < int64(70*time.Millisecond) {
+			t.Error("it never got a whole slice")
 		}
 	})
 
+	// With full slices of 20 ms, a turn of all would take 6 s, and the kernel ejects the scheduler after 5 s.
 	t.Run("gives every task of a long queue its turn", func(t *testing.T) {
 		defer attached(t)
-		const workers = 300
-		var laps [workers]atomic.Int64
-		var stop atomic.Bool
-		var wg sync.WaitGroup
-		for i := range laps {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				runtime.LockOSThread() // and exit with it: it stays bound to the CPU
-				setAffinity(t, 1)
-				for !stop.Load() {
-					laps[i].Add(1)
-				}
-			}()
+		workers := spinProcs(t, 1, 300)
+		ran := func() []int64 {
+			var times []int64
+			for _, pid := range workers {
+				ns, _ := schedstat(t, pid)
+				times = append(times, ns)
+			}
+			return times
 		}
-		<-thread(0, func() { // a priority task on another CPU
-			for end := monotonic() + int64(25*time.Second); monotonic() < end && !s.Stopped(); {
+		var done atomic.Bool
+		priority := thread(0, func() { // on another CPU
+			for !done.Load() {
 				spinCPU(time.Millisecond)
 				sleepThread(50 * time.Millisecond)
 			}
 		})
-		var before [workers]int64
-		for i := range laps {
-			before[i] = laps[i].Load()
+		defer func() { done.Store(true); <-priority }()
+		for start := time.Now(); time.Since(start) < 40*time.Second; time.Sleep(100 * time.Millisecond) {
+			if slices.Min(ran()) > int64(25*time.Millisecond) {
+				break // each has used a whole slice, and gets full ones from now on
+			}
 		}
+		before := ran()
 		time.Sleep(4 * time.Second)
 		waiting := 0
-		for i := range laps {
-			if laps[i].Load() == before[i] {
+		for i, after := range ran() {
+			if after == before[i] {
 				waiting++
 			}
 		}
-		stop.Store(true)
-		wg.Wait()
+		t.Logf("%d of %d tasks bound to a CPU did not run for 4 s", waiting, len(workers))
 		if waiting != 0 {
-			t.Errorf("%d of %d tasks bound to a CPU did not run for 4 s", waiting, workers)
+			t.Error("too long")
 		}
 	})
 
@@ -280,6 +303,19 @@ func checkAttached(t *testing.T, s *core.Sched) {
 		uei, err := s.GetUeiData()
 		t.Fatalf("the kernel ejected the scheduler: %s: %s (%v)", uei.GetReason(), uei.GetMessage(), err)
 	}
+}
+
+// schedstat returns the CPU time that pid has used, in nanoseconds, and how often it got a CPU.
+func schedstat(t *testing.T, pid int) (ran, turns int64) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/schedstat", pid))
+	if err == nil {
+		var waited int64
+		_, err = fmt.Sscan(string(b), &ran, &waited, &turns)
+	}
+	if err != nil {
+		t.Error(err)
+	}
+	return
 }
 
 func monotonic() int64 { return clockNs(unix.CLOCK_MONOTONIC) }
