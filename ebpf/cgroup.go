@@ -26,6 +26,7 @@ import (
 const (
 	maxCgroups     = 16384 // tasks of further cgroups have only their nice weight
 	maxCgroupDepth = 16    // levels of the hierarchy that count, from the task's up
+	maxSyncPasses  = 32    // see syncContrib
 	defaultWeight  = 100
 	effectiveShift = 20 // effective weights are fixed-point numbers
 
@@ -112,13 +113,15 @@ func cgroupID(cgrp *bpfCoreCgroup) uint64 {
 
 // syncContrib brings what c adds to its parent's total in line with whether c is active, and reports whether that made the
 // parent active or inactive. Activations and deactivations race without a lock: each swaps in the new contribution and adds
-// the difference, so the parent's total always is the sum of its parts, and then looks again whether c is active.
+// the difference, so the parent's total always is the sum of its parts, and then looks again whether c is active or has a new
+// weight. It ends only when it finds nothing to change, or a stale contribution would stay until the next activation. Each
+// further pass takes another change at the same moment; maxSyncPasses is for the verifier.
 func syncContrib(c, parent *cgroupCtx) bool {
 	toggled := false
-	for i := 0; i < 2; i++ {
+	for i := 0; i < maxSyncPasses; i++ {
 		want := uint64(0)
 		if atomic.LoadUint64(&c.Total) != 0 {
-			want = c.Weight
+			want = atomic.LoadUint64(&c.Weight)
 		}
 		delta := want - atomic.SwapUint64(&c.Contrib, want)
 		if delta == 0 {
@@ -145,6 +148,12 @@ func add_weight(id, weight uint64) int32 {
 	if total != 0 && total != weight {
 		return 0 // c was active and still is
 	}
+	syncUp(c)
+	return 0
+}
+
+// syncUp brings the contributions of c and, as far as that makes them active or inactive, its ancestors up to date.
+func syncUp(c *cgroupCtx) {
 	for depth := 0; depth < maxCgroupDepth; depth++ {
 		parentID := c.ParentID
 		parent := cgroups.Lookup(&parentID)
@@ -153,7 +162,6 @@ func add_weight(id, weight uint64) int32 {
 		}
 		c = parent
 	}
-	return 0
 }
 
 // taskScale returns the scale of p from its effective weight.
@@ -200,11 +208,14 @@ func scale_in_cgroup(id uint64, taskWeight, uncounted uint32) uint64 {
 
 // scaleOf returns the scale for an effective weight, in 1<<effectiveShift.
 func scaleOf(effective uint64) uint64 {
+	if effective == 0 { // rounded down, for a very light task
+		return maxScale
+	}
 	scale := div(defaultWeight<<(effectiveShift+scaleShift), effective)
 	if scale == 0 {
 		return 1
 	}
-	if effective == 0 || scale > maxScale {
+	if scale > maxScale {
 		return maxScale
 	}
 	return scale
@@ -225,6 +236,9 @@ func rootWeight() uint64 {
 // averageScale returns the scale for which a task of nice 0 gets the share it would have if there were no cgroups. The
 // scheduler's time constants hold for it.
 func averageScale() uint64 {
+	if runnable_weight == 0 {
+		return scaleOne
+	}
 	return scaleOf(div(rootWeight()*(defaultWeight<<effectiveShift), runnable_weight))
 }
 
@@ -517,10 +531,7 @@ func goland_cgroup_set_weight(ctx unsafe.Pointer, cgrp *bpfCoreCgroup, weight ui
 	if c == nil {
 		return 0
 	}
-	c.Weight = uint64(weight)
-	parentID := c.ParentID
-	if parent := cgroups.Lookup(&parentID); parent != nil {
-		syncContrib(c, parent)
-	}
+	atomic.StoreUint64(&c.Weight, uint64(weight))
+	syncUp(c) // c may become active at the same time, and its parent with it
 	return 0
 }
