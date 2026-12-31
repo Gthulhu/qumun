@@ -26,6 +26,7 @@ import (
 const (
 	maxCgroups     = 16384 // tasks of further cgroups have only their nice weight
 	maxCgroupDepth = 16    // levels of the hierarchy that count, from the task's up
+	maxStarvedScan = 8     // tasks that serveStarved looks at
 	maxSyncPasses  = 32    // see syncContrib
 	defaultWeight  = 100
 	effectiveShift = 20 // effective weights are fixed-point numbers
@@ -253,11 +254,10 @@ func div(a, b uint64) uint64 {
 // toVruntime converts CPU time to vruntime.
 func toVruntime(scale, ns uint64) uint64 { return ns * scale >> scaleShift }
 
-// maxVruntimeLead returns how far a lighter task's deadline may be ahead of the global vruntime. If heavier tasks keep all
-// CPUs busy, each has at most an equal part of all weight per CPU, so the global vruntime advances at least this much in
-// maxWeightWaitNs.
-func maxVruntimeLead() uint64 {
-	return div(maxWeightWaitNs*defaultWeight*nr_online_cpus, rootWeight())
+// maxVruntimeLead returns how far the deadline of a lighter task that can use the given number of CPUs may be ahead of the
+// global vruntime. If heavier tasks keep these CPUs busy, the global vruntime advances at least this much in maxWeightWaitNs.
+func maxVruntimeLead(cpus uint64) uint64 {
+	return div(maxWeightWaitNs*defaultWeight*cpus, rootWeight())
 }
 
 // charge adds the time a task ran since it started, or was last charged, to its vruntime. The global vruntime advances by
@@ -460,11 +460,12 @@ func nextDSQ(cpu int32) (dsqID, deadline, scale uint64, ok bool) {
 func bpfKfuncScxBpfDsqMove(it *iterScxDsq, p *bpfCoreTaskStruct, dsqID, enqFlags uint64) bool
 func bpfKfuncScxBpfDispatchFromDsq(it *iterScxDsq, p *bpfCoreTaskStruct, dsqID, enqFlags uint64) bool
 
-// serveStarved looks at the last task of a DSQ, and reports whether it has waited for longer than maxWeightWaitNs and may
-// run on cpu. With move, which only ops.dispatch may ask for, it moves the task to the CPU's local DSQ first.
+// serveStarved looks at the last tasks of a DSQ, and reports whether one of them has waited for longer than maxWeightWaitNs
+// and may run on cpu. With move, which only ops.dispatch may ask for, it moves the task to the CPU's local DSQ first.
 //
 // This is for a light task that was queued when no heavy one was runnable: its deadline may then be out of reach, as it
-// stays what it was while the global vruntime slows down. Later ones are bounded by maxVruntimeLead, and so before it.
+// stays what it was while the global vruntime slows down. Later ones are bounded by maxVruntimeLead, and so before it. It looks at
+// more than one as the last may be new, or not allowed on cpu.
 func serveStarved(dsqID uint64, cpu int32, move bool) bool {
 	const scxDSQIterRev = 1 << 16
 	if bpfKfuncScxBpfDsqNrQueued(dsqID) == 0 {
@@ -473,18 +474,25 @@ func serveStarved(dsqID uint64, cpu int32, move bool) bool {
 	var it iterScxDsq
 	served := false
 	bpfKfuncBpfIterScxDsqNew(&it, dsqID, scxDSQIterRev)
-	if p := bpfKfuncBpfIterScxDsqNext(&it); p != nil {
-		tctx := task_ctx_stor.TaskStorageGet(unsafe.Pointer(p), nil, 0)
-		if tctx != nil && timeDelta(scxBpfNow(), tctx.QueuedAt) > maxWeightWaitNs && (dsqID != sharedDSQ ||
-			!isMigrationDisabled(p) && bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr)) {
-			if !move {
-				served = true
-			} else if bpf.KsymExists(bpfKfuncScxBpfDsqMove) {
-				served = bpfKfuncScxBpfDsqMove(&it, p, __SCX_DSQ_LOCAL, 0)
-			} else if bpf.KsymExists(bpfKfuncScxBpfDispatchFromDsq) { // before Linux 6.13
-				served = bpfKfuncScxBpfDispatchFromDsq(&it, p, __SCX_DSQ_LOCAL, 0)
-			}
+	now := scxBpfNow()
+	for i := 0; i < maxStarvedScan; i++ {
+		p := bpfKfuncBpfIterScxDsqNext(&it)
+		if p == nil {
+			break
 		}
+		tctx := task_ctx_stor.TaskStorageGet(unsafe.Pointer(p), nil, 0)
+		if tctx == nil || timeDelta(now, tctx.QueuedAt) <= maxWeightWaitNs || (dsqID == sharedDSQ &&
+			(isMigrationDisabled(p) || !bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr))) {
+			continue
+		}
+		if !move {
+			served = true
+		} else if bpf.KsymExists(bpfKfuncScxBpfDsqMove) {
+			served = bpfKfuncScxBpfDsqMove(&it, p, __SCX_DSQ_LOCAL, 0)
+		} else if bpf.KsymExists(bpfKfuncScxBpfDispatchFromDsq) { // before Linux 6.13
+			served = bpfKfuncScxBpfDispatchFromDsq(&it, p, __SCX_DSQ_LOCAL, 0)
+		}
+		break
 	}
 	bpfKfuncBpfIterScxDsqDestroy(&it)
 	return served

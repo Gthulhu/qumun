@@ -150,6 +150,43 @@ func TestCgroupWeightKernelMode(t *testing.T) {
 		}
 	})
 
+	// While only one CPU is busy, the global vruntime advances slowly.
+	run("light tasks bound to a CPU wait for about a second", func(t *testing.T) {
+		light, heavy := newCgroup(t, cgroupRoot, "light", 1), newCgroup(t, cgroupRoot, "heavy", 10000)
+		var pinned unix.CPUSet
+		pinned.Set(0)
+		bind := func(c *cgroup) {
+			for _, p := range c.procs {
+				if err := unix.SchedSetaffinity(p.Pid, &pinned); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		light.spin(3)
+		bind(light)
+		heavy.spin(1)
+		bind(heavy)
+		time.Sleep(3 * time.Second)
+		last, since := light.taskTimes(), make([]time.Time, 3)
+		for i := range since {
+			since[i] = time.Now()
+		}
+		var longest time.Duration
+		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			now := time.Now()
+			for i, ran := range light.taskTimes() {
+				longest = max(longest, now.Sub(since[i]))
+				if ran != last[i] {
+					last[i], since[i] = ran, now
+				}
+			}
+		}
+		t.Logf("a light task waited for %v at most", longest)
+		if longest > 2*time.Second {
+			t.Error("too long")
+		}
+	})
+
 	run("policy comes before weight", func(t *testing.T) {
 		light, heavy := newCgroup(t, cgroupRoot, "light", 10), newCgroup(t, cgroupRoot, "heavy", 1000)
 		light.spin(1)

@@ -1159,7 +1159,13 @@ func task_deadline(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) uint64 {
 	endBoost(tctx)
 	average := averageScale()
 	awakeMax := toVruntime(scale, slice_lag)
-	lead := maxVruntimeLead()
+	cpus := nr_online_cpus // that p can use: only these must be busy while it waits
+	if isPCPUTask(p) {
+		cpus = 1
+	} else if allowed := uint64(p.NrCpusAllowed); allowed < cpus {
+		cpus = allowed
+	}
+	lead := maxVruntimeLead(cpus)
 
 	// Scale the credit by the queue pressure, and give none when the queued work spans the starvation window.
 	if nrQueue*default_slice >= starvationThreshNs {
