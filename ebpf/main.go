@@ -41,7 +41,8 @@ const (
 	userschedTimerNs     = nsecPerSec / 10
 	userschedPreemptNs   = nsecPerMsec
 	userschedStallNs     = nsecPerSec / 5
-	maxSentScan          = 64 // entries of sent that rescueTasks looks at
+	maxUserschedStallNs  = 10 * nsecPerSec // after which the scheduler ends
+	maxSentScan          = 64              // entries of sent that rescueTasks looks at
 	maxWakeupFreq        = 64
 	starvationMs         = 5000
 	runtimeThresholdNs   = 500000000 // THRESHOLD
@@ -285,6 +286,7 @@ var (
 	usersched_last_preempt_at uint64
 	usersched_needed          uint32 // whether the userspace scheduler should run
 	usersched_stalled         uint32 // whether BPF does without it, as it has not dispatched a task for userschedStallNs
+	usersched_stalled_at      uint64
 	sent_head                 uint64 // how many tasks have been sent to the userspace scheduler
 	sent_tail                 uint64 // none before this one waits for it
 	nr_cpu_ids                uint64
@@ -562,6 +564,9 @@ var fmtStatsTimerArm = newScxFmt("Failed to arm stats timer")
 
 //go:section .data.fmt
 var fmtSchedTimerLookup = newScxFmt("Failed to lookup scheduler timer")
+
+//go:section .data.fmt
+var fmtUserschedStall = newScxFmt("The userspace scheduler has stalled")
 
 //go:section .data.fmt
 var fmtSchedTimerArm = newScxFmt("Failed to arm scheduler timer")
@@ -1595,7 +1600,8 @@ func sentTask(n uint32, now uint64, rescue bool) (waits, late bool) {
 //
 // The userspace scheduler can wait for a task that waits for it. To create a thread, which the Go runtime does at any time, it
 // needs the kernel's cgroup lock. What moves a process to another cgroup, as every container start does, can lose its CPU
-// while it holds that lock. Without this, the kernel would eject the scheduler after 5 seconds.
+// while it holds that lock. Without this, the kernel would eject the scheduler after 5 seconds. If it stays stalled for
+// maxUserschedStallNs, the timer ends the scheduler.
 func rescueTasks() {
 	now := scxBpfNow()
 	for i := range bpf.For(0, maxSentScan) {
@@ -1922,12 +1928,17 @@ func userschedTimerFn(_ *bpf.Map[uint32, userschedTimer], _ *uint32, t *usersche
 		bpfKfuncBpfRcuReadUnlock()
 	}
 	if oldestSent() {
-		usersched_stalled = 1
+		if usersched_stalled == 0 {
+			usersched_stalled, usersched_stalled_at = 1, scxBpfNow()
+		}
 		for cpu := range bpf.For(0, int32(nr_cpu_ids)) {
 			bpfKfuncScxBpfKickCpu(cpu, __SCX_KICK_IDLE)
 		}
-	} else if nr_queued == 0 {
+	} else if nr_queued == 0 && nr_scheduled == 0 {
 		usersched_stalled = 0
+	}
+	if usersched_stalled != 0 && timeDelta(scxBpfNow(), usersched_stalled_at) > maxUserschedStallNs {
+		scxBpfError(&fmtUserschedStall) // it does not recover: leave the tasks to the kernel
 	}
 	if t.Timer.Start(userschedTimerNs, 0) != 0 {
 		scxBpfError(&fmtStatsTimerArm)

@@ -108,6 +108,17 @@ func TestUserModeStall(t *testing.T) {
 		} else {
 			t.Logf("the loop dispatched %d tasks in the second after it went on", more)
 		}
+
+		pauseLoop.Store(true)
+		for start := time.Now(); !s.Stopped(); time.Sleep(200 * time.Millisecond) {
+			if time.Since(start) > 15*time.Second {
+				t.Fatal("the scheduler does not end although the loop has not run for 15 s")
+			}
+		}
+		uei, err := s.GetUeiData()
+		if got := uei.GetMessage(); err != nil || !strings.Contains(got, "stalled") {
+			t.Errorf("the scheduler ended with %q (%v), want a message about the stall", got, err)
+		}
 	})
 
 	// To create a thread, the Go runtime has to wait for the lock that a move between cgroups holds. What moves can wait for
