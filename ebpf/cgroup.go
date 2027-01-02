@@ -540,6 +540,14 @@ func serveStarved(dsqID uint64, cpu int32, move bool) bool {
 			served = bpfKfuncScxBpfDsqMove(&it, p, __SCX_DSQ_LOCAL, 0)
 		} else if bpf.KsymExists(bpfKfuncScxBpfDispatchFromDsq) { // before Linux 6.13
 			served = bpfKfuncScxBpfDispatchFromDsq(&it, p, __SCX_DSQ_LOCAL, 0)
+		} else {
+			break
+		}
+		if !served {
+			continue // another CPU took it
+		}
+		if move {
+			tctx.InShared = false // it did not have the earliest deadline, so goland_running must not advance to it
 		}
 		break
 	}
