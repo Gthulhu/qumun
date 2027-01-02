@@ -449,6 +449,17 @@ type taskCtx struct {
 	LastWokeAt           uint64
 	WakeupFreq           uint64
 	UserspaceEnqueuedAt  uint64
+
+	// The rest is for kernel mode; see cgroup.go.
+	Vruntime    uint64
+	Scale       uint64 // vruntime per CPU time, from the effective weight when last queued
+	TurnNs      uint64 // CPU time since it last got a CPU, up to the last charge
+	CgroupID    uint64
+	RunCgroupID uint64 // where it is counted as runnable
+	RunWeight   uint64 // with which weight; 0 while it sleeps
+	QueuedAt    uint64
+	InShared    bool // waits in the shared DSQ
+	Boosted     bool // had priority level 0-9 when it last started
 }
 
 // userschedTimer is struct usersched_timer, the heartbeat that wakes the userspace scheduler.
@@ -683,14 +694,6 @@ func cpuPriority(cpu int32) int32 {
 	return perCPUInt32(uintptr(unsafe.Pointer(&sched_core_priority)), cpu)
 }
 
-func scaleByTaskWeight(p *bpfCoreTaskStruct, value uint64) uint64 {
-	return value * uint64(p.Scx.Weight) / 100
-}
-
-func scaleByTaskWeightInverse(p *bpfCoreTaskStruct, value uint64) uint64 {
-	return value * 100 / uint64(p.Scx.Weight)
-}
-
 func timeBefore(a, b uint64) bool { return int64(a-b) < 0 }
 
 func timeDelta(after, before uint64) int64 {
@@ -766,7 +769,7 @@ func calcVtimeReduction(prio uint32, baseVtime uint64) uint64 {
 		return 0
 	}
 	reductionPct := uint64(190-prio*9) / 2
-	return baseVtime * reductionPct / 100
+	return baseVtime / 100 * reductionPct
 }
 
 // handlePriorityTask dispatches a priority task and reports whether it did. Levels 0-9 preempt tasks of lower
@@ -784,11 +787,17 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 	prioSlice := *prioElem
 
 	if taskPrio >= 10 && taskPrio <= 20 {
-		reduction := calcVtimeReduction(taskPrio, p.Scx.DsqVtime)
-		adjusted := uint64(0)
-		if p.Scx.DsqVtime > reduction {
-			adjusted = p.Scx.DsqVtime - reduction
+		vtime := p.Scx.DsqVtime
+		if kernel_mode {
+			if tctx := tryLookupTaskCtx(p); tctx != nil {
+				tctx.Scale = taskScale(p, tctx)
+				endBoost(tctx)
+				vtime = tctx.Vruntime
+				// Not InShared: with its reduction, p can start before tasks that are behind it.
+				tctx.InShared, tctx.QueuedAt = false, scxBpfNow()
+			}
 		}
+		adjusted := vtime - calcVtimeReduction(taskPrio, vtime)
 		cpu := bpfKfuncScxBpfPickIdleCpu(p.CpusPtr, 0)
 		if cpu >= 0 {
 			scxBpfDsqInsertVtime(p, cpuToDSQ(cpu), prioSlice, adjusted, enqFlags)
@@ -826,15 +835,26 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 	if cpu < 0 {
 		return false
 	}
+	if kernel_mode {
+		if tctx := tryLookupTaskCtx(p); tctx != nil {
+			tctx.Scale = taskScale(p, tctx)
+			dropDebt(tctx)
+		}
+	}
 	priority_last_at = scxBpfNow()
-	flags := __SCX_ENQ_PREEMPT
-	if !claimed {
+	flags, kick := __SCX_ENQ_PREEMPT, __SCX_KICK_IDLE
+	if kernel_mode && takeDisplaced(cpu, pid) {
+		// The next task has been picked, but does not run yet: let it start, and preempt it then.
+		flags, kick = __SCX_ENQ_HEAD, __SCX_KICK_PREEMPT
+	} else if !claimed {
 		// Preempt only a task of strictly lower priority.
 		flags = __SCX_ENQ_HEAD
+	} else if kernel_mode {
+		closeToWeight(cpu)
 	}
 	scxBpfDsqInsert(p, __SCX_DSQ_LOCAL_ON|uint64(uint32(cpu)), prioSlice, flags)
 	atomic.AddUint64(dispatchCounter, 1)
-	bpfKfuncScxBpfKickCpu(cpu, __SCX_KICK_IDLE)
+	bpfKfuncScxBpfKickCpu(cpu, kick)
 	return true
 }
 
@@ -1117,71 +1137,134 @@ func calcAvg(oldVal, newVal uint64) uint64 { return oldVal - oldVal>>2 + newVal>
 // updateFreq folds the frequency of an interval into freq.
 func updateFreq(freq, interval uint64) uint64 { return calcAvg(freq, 100*nsecPerMsec/interval) }
 
-// taskDeadline returns p's deadline in kernel mode: its vruntime plus its vruntime since it last slept, which
-// favors tasks that run in short bursts.
-func taskDeadline(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) uint64 {
+// task_deadline returns p's deadline in kernel mode: its vruntime plus its vruntime since it last slept, which
+// favors tasks that run in short bursts. It brings p's scale up to date.
+//
+//export task_deadline
+func task_deadline(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) uint64 {
+	if tctx == nil {
+		return vtime_now
+	}
 	qThresh := uint64(1)
-	if t := starvationThreshNs / default_slice; t > 1 {
-		qThresh = t
+	if slice := default_slice; slice != 0 && slice < starvationThreshNs {
+		qThresh = div(starvationThreshNs, slice)
 	}
-	nrQueue := uint64(bpfKfuncScxBpfDsqNrQueued(cpuToDSQ(cpu))) + uint64(bpfKfuncScxBpfDsqNrQueued(sharedDSQ))
+	nrQueue := uint64(bpfKfuncScxBpfDsqNrQueued(uint64(uint32(cpu)))) + uint64(bpfKfuncScxBpfDsqNrQueued(sharedDSQ))
 	lagScale := tctx.WakeupFreq
-	if lagScale < 1 {
-		lagScale = 1
+	if lagScale < 1 || tctx.ExecRuntime >= default_slice {
+		lagScale = 1 // it no longer runs in short bursts, however often it woke before
 	}
-	awakeMax := scaleByTaskWeightInverse(p, slice_lag)
+	scale := taskScale(p, tctx)
+	tctx.Scale = scale
+	endBoost(tctx)
+	average := averageScale()
+	awakeMax := toVruntime(scale, slice_lag)
+	cpus := nr_online_cpus // that p can use: only these must be busy while it waits
+	if isPCPUTask(p) {
+		cpus = 1
+	} else if allowed := uint64(p.NrCpusAllowed); allowed < cpus {
+		cpus = allowed
+	}
+	lead := maxVruntimeLead(cpus)
 
 	// Scale the credit by the queue pressure, and give none when the queued work spans the starvation window.
 	if nrQueue*default_slice >= starvationThreshNs {
 		lagScale = 1
-	} else if lagScale = lagScale * qThresh / (qThresh + nrQueue); lagScale < 1 {
+	} else if lagScale = div(lagScale*qThresh, qThresh+nrQueue); lagScale < 1 {
 		lagScale = 1
 	}
 
-	vtimeMin := vtime_now - scaleByTaskWeight(p, slice_lag*lagScale)
-	if timeBefore(p.Scx.DsqVtime, vtimeMin) {
-		p.Scx.DsqVtime = vtimeMin
+	credit := div(slice_lag*lagScale*average, scale)
+	if credit > maxCreditNs {
+		credit = maxCreditNs
+	}
+	credit = toVruntime(average, credit)
+	// The credit of a heavier task must not make the others wait for longer than their weight does.
+	if limit := toVruntime(average, slice_lag); scale < average && credit > limit && credit > lead {
+		credit = limit
+		if lead > credit {
+			credit = lead
+		}
+	}
+	// A task that has not slept is not given credit but is owed what it waited for, and it had to wait until the others'
+	// deadlines passed its own, which is up to awakeMax after its vruntime.
+	if tctx.ExecRuntime != 0 && credit < 2*awakeMax {
+		credit = 2 * awakeMax
+	}
+	if vtimeMin := vtime_now - credit; timeBefore(tctx.Vruntime, vtimeMin) {
+		tctx.Vruntime = vtimeMin
 	}
 	if timeBefore(awakeMax, tctx.AwakeVtime) {
 		tctx.AwakeVtime = awakeMax
 	}
-	return p.Scx.DsqVtime + tctx.AwakeVtime
+	deadline := tctx.Vruntime + tctx.AwakeVtime
+	// Of the tasks bound to a CPU, which may together get more than their share of the machine, the heavy ones have the same
+	// limit. Otherwise they would fall behind the light ones there.
+	if scale > average+average/8 || isPCPUTask(p) {
+		if latest := vtime_now + lead; timeBefore(latest, deadline) {
+			deadline = latest
+			if timeBefore(latest, tctx.Vruntime) {
+				tctx.Vruntime = latest
+			}
+		}
+	}
+	return deadline
 }
 
-// taskSlice returns a time slice scaled by p's weight and the number of waiting tasks, in kernel mode.
-func taskSlice(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) uint64 {
+// fairSlice returns a time slice scaled by the number of waiting tasks, in kernel mode.
+func fairSlice(cpu int32, tctx *taskCtx) uint64 {
 	nrOwn := uint64(bpfKfuncScxBpfDsqNrQueued(cpuToDSQ(cpu)))
 	nrShared := uint64(bpfKfuncScxBpfDsqNrQueued(sharedDSQ))
+	slice := default_slice
 	// A task that has used a whole slice without sleeping gains nothing from switching more often, and the tasks that
 	// need the CPU soon preempt it. Yet however many wait in a DSQ, each gets its turn within about maxQueueRoundNs.
 	if tctx != nil && tctx.ExecRuntime >= default_slice && scxBpfNow()-priority_last_at < priorityActiveNs {
-		slice := scaleByTaskWeight(p, default_slice)
-		if limit := maxQueueRoundNs / (nrOwn + 1); slice > limit {
+		if limit := div(maxQueueRoundNs, nrOwn+1); slice > limit {
 			slice = limit
 		}
-		if limit := maxQueueRoundNs * nr_online_cpus / (nrShared + 1); slice > limit {
+		if limit := div(maxQueueRoundNs*nr_online_cpus, nrShared+1); slice > limit {
 			slice = limit
 		}
-		return slice
+	} else if nrOwn+nrShared > 1 {
+		slice = div(slice, nrOwn+nrShared)
 	}
-	nrWait := nrOwn + nrShared
-	if nrWait < 1 {
-		nrWait = 1
+	if slice < minSliceNs {
+		slice = minSliceNs
 	}
-	return scaleByTaskWeight(p, default_slice) / nrWait
+	return slice
+}
+
+// task_slice returns the time slice of a task in kernel mode: less for a light task, so that heavier ones wait less for it. Its
+// share does not depend on this, only how often it switches.
+//
+//export task_slice
+func task_slice(cpu int32, tctx *taskCtx) uint64 {
+	slice := fairSlice(cpu, tctx)
+	if tctx != nil && slice > minLightSliceNs {
+		if average := averageScale(); tctx.Scale > average {
+			if slice = div(slice*average, tctx.Scale); slice < minLightSliceNs {
+				slice = minLightSliceNs
+			}
+		}
+	}
+	return slice
 }
 
 func isPCPUTask(p *bpfCoreTaskStruct) bool { return p.NrCpusAllowed == 1 || isMigrationDisabled(p) }
 
-// dispatchTaskKernelMode inserts p into a DSQ by deadline, in kernel mode.
-func dispatchTaskKernelMode(p *bpfCoreTaskStruct, dsq uint64, cpu int32, enqFlags uint64) {
+// dispatchTaskKernelMode inserts p into a DSQ by deadline, in kernel mode, and returns the deadline.
+func dispatchTaskKernelMode(p *bpfCoreTaskStruct, dsq uint64, cpu int32, enqFlags uint64) uint64 {
 	tctx := tryLookupTaskCtx(p)
+	deadline := vtime_now
 	if tctx == nil {
-		scxBpfDsqInsertVtime(p, dsq, default_slice, p.Scx.DsqVtime, enqFlags)
+		scxBpfDsqInsertVtime(p, dsq, default_slice, deadline, enqFlags)
 	} else {
-		scxBpfDsqInsertVtime(p, dsq, taskSlice(p, cpu, tctx), taskDeadline(p, cpu, tctx), enqFlags)
+		deadline = task_deadline(p, cpu, tctx) // before task_slice, for the scale
+		tctx.InShared, tctx.QueuedAt = dsq == sharedDSQ, scxBpfNow()
+		scxBpfDsqInsertVtime(p, dsq, task_slice(cpu, tctx), deadline, enqFlags)
 	}
 	atomic.AddUint64(&nr_kernel_dispatches, 1)
+	return deadline
 }
 
 func goland_select_cpu(ctx unsafe.Pointer, p *bpfCoreTaskStruct, prevCPU int32, wakeFlags uint64) int32 {
@@ -1318,7 +1401,7 @@ func enqueueTaskKernelMode(p *bpfCoreTaskStruct, enqFlags uint64) {
 
 	// Per-CPU kthreads, kswapd, and khugepaged run first on their CPUs, as stalling them can stall the system.
 	if (isKthread(p) && p.NrCpusAllowed == 1) || isKswapd(p) || isKhugepaged(p) {
-		scxBpfDsqInsert(p, __SCX_DSQ_LOCAL, taskSlice(p, prevCPU, nil), enqFlags)
+		scxBpfDsqInsert(p, __SCX_DSQ_LOCAL, task_slice(prevCPU, nil), enqFlags)
 		atomic.AddUint64(&nr_kernel_dispatches, 1)
 		return
 	}
@@ -1326,7 +1409,7 @@ func enqueueTaskKernelMode(p *bpfCoreTaskStruct, enqFlags uint64) {
 		return
 	}
 	if isPCPUTask(p) {
-		dispatchTaskKernelMode(p, cpuToDSQ(prevCPU), prevCPU, enqFlags)
+		preempt_lighter(p, prevCPU, dispatchTaskKernelMode(p, cpuToDSQ(prevCPU), prevCPU, enqFlags), 1)
 		return
 	}
 	// Dispatch to an idle CPU if ops.select_cpu was skipped.
@@ -1339,8 +1422,9 @@ func enqueueTaskKernelMode(p *bpfCoreTaskStruct, enqFlags uint64) {
 			return
 		}
 	}
-	dispatchTaskKernelMode(p, sharedDSQ, prevCPU, enqFlags)
+	deadline := dispatchTaskKernelMode(p, sharedDSQ, prevCPU, enqFlags)
 	bpfKfuncScxBpfKickCpu(prevCPU, __SCX_KICK_IDLE)
+	preempt_lighter(p, prevCPU, deadline, nr_cpu_ids)
 }
 
 // enqueueUserschedTask queues the userspace scheduler, which runs on an idle CPU when it has work.
@@ -1432,12 +1516,26 @@ func keepRunning(p *bpfCoreTaskStruct) bool { return isQueued(p) }
 
 func goland_dispatch(ctx unsafe.Pointer, cpu int32, prev *bpfCoreTaskStruct) int32 {
 	if kernel_mode {
+		noteDisplaced(cpu, prev)
+		if serveStarved(sharedDSQ, cpu, true) || serveStarved(cpuToDSQ(cpu), cpu, true) {
+			return 0
+		}
+		if dsq, _, _, ok := nextDSQ(cpu); ok && scxBpfDsqMoveToLocal(dsq, 0) {
+			return 0
+		}
+		// The task is gone, or cannot run here.
 		if scxBpfDsqMoveToLocal(cpuToDSQ(cpu), 0) || scxBpfDsqMoveToLocal(sharedDSQ, 0) {
 			return 0
 		}
 		// No other task wants to run: give the current one another slice.
 		if prev != nil && keepRunning(prev) {
-			prev.Scx.Slice = taskSlice(prev, cpu, tryLookupTaskCtx(prev))
+			tctx := tryLookupTaskCtx(prev)
+			if tctx != nil && priorityLevel(uint32(prev.Pid)) >= 10 {
+				recharge(prev, cpu, tctx)
+				tctx.TurnNs = 0
+			}
+			prev.Scx.Slice = task_slice(cpu, tctx)
+			takeDisplaced(cpu, uint32(prev.Pid)) // it was not
 		}
 		return 0
 	}
@@ -1495,6 +1593,10 @@ func goland_runnable(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 		}
 		tctx.WakeupFreq = freq
 		tctx.LastWokeAt = now
+		if tctx.RunWeight == 0 {
+			tctx.RunCgroupID, tctx.RunWeight = tctx.CgroupID, uint64(p.Scx.Weight)
+			add_weight(tctx.RunCgroupID, tctx.RunWeight)
+		}
 	}
 	return 0
 }
@@ -1516,8 +1618,17 @@ func goland_running(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 		return 0
 	}
 	tctx.StartTs = scxBpfNow()
-	if kernel_mode && timeBefore(vtime_now, p.Scx.DsqVtime) {
-		vtime_now = p.Scx.DsqVtime
+	if kernel_mode {
+		tctx.TurnNs = 0
+		// The global vruntime must not fall behind what waits, or new tasks would run for long to catch up. p had the
+		// earliest deadline of the shared DSQ, so the other long-running tasks in it are not behind this. A task that
+		// found an idle CPU tells nothing: it may be far ahead.
+		if tctx.InShared {
+			advanceVtime(deadlineOf(tctx) - toVruntime(tctx.Scale, slice_lag))
+		}
+		tctx.InShared = false
+		tctx.Boosted = priorityLevel(pid) < 10
+		publishRun(cpu, p, tctx, tctx.Boosted)
 	}
 	return 0
 }
@@ -1539,12 +1650,10 @@ func goland_stopping(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 		return 0
 	}
 	tctx.StopTs = now
-	tctx.ExecRuntime += now - tctx.StartTs
-
 	if kernel_mode {
-		deltaVtime := scaleByTaskWeightInverse(p, now-tctx.StartTs)
-		p.Scx.DsqVtime += deltaVtime
-		tctx.AwakeVtime += deltaVtime
+		charge(tctx, now)
+	} else {
+		tctx.ExecRuntime += now - tctx.StartTs
 	}
 	return 0
 }
@@ -1552,6 +1661,9 @@ func goland_stopping(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 func goland_enable(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 	if kernel_mode {
 		p.Scx.DsqVtime = vtime_now
+		if tctx := tryLookupTaskCtx(p); tctx != nil {
+			tctx.Vruntime, tctx.Scale = vtime_now, scaleOne
+		}
 	} else {
 		p.Scx.DsqVtime = 0
 	}
@@ -1560,9 +1672,13 @@ func goland_enable(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 }
 
 // goland_init_task creates the context of a new task.
-func goland_init_task(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
-	if task_ctx_stor.TaskStorageGet(unsafe.Pointer(p), nil, bpf.LocalStorageGetFCreate) == nil {
+func goland_init_task(ctx unsafe.Pointer, p *bpfCoreTaskStruct, args *bpfCoreScxInitTaskArgs) int32 {
+	tctx := task_ctx_stor.TaskStorageGet(unsafe.Pointer(p), nil, bpf.LocalStorageGetFCreate)
+	if tctx == nil {
 		return errENOMEM
+	}
+	if kernel_mode && bpf.CoreFieldExists(unsafe.Pointer(&args.Cgroup)) != 0 {
+		tctx.CgroupID = cgroupID(args.Cgroup)
 	}
 	return 0
 }
@@ -1709,6 +1825,7 @@ func goland_update_idle(ctx unsafe.Pointer, cpu int32, idle bool) int32 {
 func goland_tick(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 	if kernel_mode {
 		extendPriorityTask(p)
+		extendByWeight(p)
 	}
 	if !max_time_watchdog || (!kernel_mode && isBelongUserschedTask(p)) {
 		return 0
@@ -1717,7 +1834,8 @@ func goland_tick(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 	if tctx == nil {
 		return 0
 	}
-	if scxBpfNow()-tctx.StartTs > runtimeThresholdNs {
+	// In kernel mode, an extension by weight charges what ran before to TurnNs and resets StartTs.
+	if tctx.TurnNs+scxBpfNow()-tctx.StartTs > runtimeThresholdNs {
 		bpfKfuncScxBpfKickCpu(int32(bpf.GetSmpProcessorID()), __SCX_KICK_PREEMPT)
 		bpf.Printk("pid: %d exceed the threshold\x00", uint64(p.Pid), 0, 0)
 	}
@@ -1734,9 +1852,14 @@ type bpfCoreSchedExtOps struct {
 	Runnable         func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
 	Running          func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
 	Stopping         func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
+	Quiescent        func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
 	Enable           func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
-	InitTask         func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
+	InitTask         func(ctx unsafe.Pointer, p *bpfCoreTaskStruct, args *bpfCoreScxInitTaskArgs) int32
 	ExitTask         func(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32
+	CgroupInit       func(ctx unsafe.Pointer, cgrp *bpfCoreCgroup, args *bpfCoreScxCgroupInitArgs) int32
+	CgroupExit       func(ctx unsafe.Pointer, cgrp *bpfCoreCgroup) int32
+	CgroupMove       func(ctx unsafe.Pointer, p *bpfCoreTaskStruct, from, to *bpfCoreCgroup) int32
+	CgroupSetWeight  func(ctx unsafe.Pointer, cgrp *bpfCoreCgroup, weight uint32) int32
 	Init             func(ctx unsafe.Pointer) int32
 	Exit             func(ctx unsafe.Pointer, ei *bpfCoreScxExitInfo) int32
 	TimeoutMs        uint32
@@ -1755,9 +1878,14 @@ var goland = bpfCoreSchedExtOps{
 	Runnable:         goland_runnable,
 	Running:          goland_running,
 	Stopping:         goland_stopping,
+	Quiescent:        goland_quiescent,
 	Enable:           goland_enable,
 	InitTask:         goland_init_task,
 	ExitTask:         goland_exit_task,
+	CgroupInit:       goland_cgroup_init,
+	CgroupExit:       goland_cgroup_exit,
+	CgroupMove:       goland_cgroup_move,
+	CgroupSetWeight:  goland_cgroup_set_weight,
 	Init:             goland_init,
 	Exit:             goland_exit,
 	TimeoutMs:        5000,
