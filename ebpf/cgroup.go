@@ -27,6 +27,7 @@ const (
 	maxCgroups     = 16384 // tasks of further cgroups have only their nice weight
 	maxCgroupDepth = 16    // levels of the hierarchy that count, from the task's up
 	maxStarvedScan = 8     // tasks that serveStarved looks at
+	maxFirstScan   = 8     // tasks that firstOf looks at
 	maxSyncPasses  = 32    // see syncContrib
 	defaultWeight  = 100
 	effectiveShift = 20 // effective weights are fixed-point numbers
@@ -439,15 +440,15 @@ func kickClaimed(claim int32) {
 }
 
 // first_in returns the deadline with which a task is queued in a DSQ if a CPU has been preempted for it before, while it was
-// with the userspace scheduler: before the first one there, which must not get the CPU instead, unless userspace has put
-// that first.
+// with the userspace scheduler: before the first one there that may run on cpu, which must not get the CPU instead, unless
+// userspace has put that first.
 //
 //export first_in
-func first_in(dsqID, deadline uint64) uint64 {
+func first_in(dsqID, deadline uint64, cpu int32) uint64 {
 	if bpfKfuncScxBpfDsqNrQueued(dsqID) == 0 {
 		return deadline
 	}
-	if first, _, ok := firstOf(dsqID); ok && first != 0 && timeBefore(first, deadline) {
+	if first, _, ok := firstOf(dsqID, cpu); ok && first != 0 && timeBefore(first, deadline) {
 		return first - 1
 	}
 	return deadline
@@ -462,30 +463,44 @@ func bpfKfuncBpfIterScxDsqNew(it *iterScxDsq, dsqID, flags uint64) int32
 func bpfKfuncBpfIterScxDsqNext(it *iterScxDsq) *bpfCoreTaskStruct
 func bpfKfuncBpfIterScxDsqDestroy(it *iterScxDsq)
 
-// firstOf returns the deadline and scale of the first task of a DSQ, and whether there is one.
-func firstOf(dsqID uint64) (deadline, scale uint64, ok bool) {
+// mayRunFrom reports whether cpu may take p from a DSQ. Only the shared one has tasks that may not run on every CPU it serves.
+func mayRunFrom(dsqID uint64, p *bpfCoreTaskStruct, cpu int32) bool {
+	return dsqID != sharedDSQ || (!isMigrationDisabled(p) && bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr))
+}
+
+// firstOf returns the deadline and scale of the first task of a DSQ that may run on cpu, and whether there is one among the
+// first maxFirstScan.
+func firstOf(dsqID uint64, cpu int32) (deadline, scale uint64, ok bool) {
 	var it iterScxDsq
 	bpfKfuncBpfIterScxDsqNew(&it, dsqID, 0)
-	if p := bpfKfuncBpfIterScxDsqNext(&it); p != nil {
+	for i := 0; i < maxFirstScan; i++ {
+		p := bpfKfuncBpfIterScxDsqNext(&it)
+		if p == nil {
+			break
+		}
+		if !mayRunFrom(dsqID, p, cpu) {
+			continue
+		}
 		deadline, scale, ok = p.Scx.DsqVtime, scaleOne, true
 		if tctx := task_ctx_stor.TaskStorageGet(unsafe.Pointer(p), nil, 0); tctx != nil {
 			scale = tctx.Scale
 		}
+		break
 	}
 	bpfKfuncBpfIterScxDsqDestroy(&it)
 	return
 }
 
-// nextDSQ returns which of the two DSQs that cpu serves has the task with the earliest deadline, and that task's deadline
-// and scale.
+// nextDSQ returns which of the two DSQs that cpu serves has the task with the earliest deadline that may run on cpu, and that
+// task's deadline and scale.
 func nextDSQ(cpu int32) (dsqID, deadline, scale uint64, ok bool) {
 	if bpfKfuncScxBpfDsqNrQueued(sharedDSQ) != 0 {
 		dsqID = sharedDSQ
-		deadline, scale, ok = firstOf(sharedDSQ)
+		deadline, scale, ok = firstOf(sharedDSQ, cpu)
 	}
 	own := cpuToDSQ(cpu)
 	if bpfKfuncScxBpfDsqNrQueued(own) != 0 {
-		if d, sc, found := firstOf(own); found && (!ok || !timeBefore(deadline, d)) {
+		if d, sc, found := firstOf(own, cpu); found && (!ok || !timeBefore(deadline, d)) {
 			return own, d, sc, true
 		}
 	}
@@ -516,8 +531,7 @@ func serveStarved(dsqID uint64, cpu int32, move bool) bool {
 			break
 		}
 		tctx := task_ctx_stor.TaskStorageGet(unsafe.Pointer(p), nil, 0)
-		if tctx == nil || timeDelta(now, tctx.QueuedAt) <= maxWeightWaitNs || (dsqID == sharedDSQ &&
-			(isMigrationDisabled(p) || !bpfKfuncBpfCpumaskTestCpu(uint32(cpu), p.CpusPtr))) {
+		if tctx == nil || timeDelta(now, tctx.QueuedAt) <= maxWeightWaitNs || !mayRunFrom(dsqID, p, cpu) {
 			continue
 		}
 		if !move {

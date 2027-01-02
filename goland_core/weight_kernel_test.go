@@ -231,22 +231,43 @@ func testCgroupWeight(t *testing.T, attach func(*testing.T, string) *core.Sched)
 		}
 	})
 
+	// The tasks that may not run on CPU 0 are so heavy that one of them is always first in the shared queue. It must not end the
+	// slices of the tasks on CPU 0, which would then take turns whatever their weights. They get more than their share of the
+	// machine and so reach the limit of maxWeightWaitNs, which is why their shares are not exact.
+	run("tasks for other CPUs do not end a slice", func(t *testing.T) {
+		if cpus < 3 {
+			t.Skipf("needs 3 CPUs, have %d", cpus)
+		}
+		var first, others unix.CPUSet
+		first.Set(0)
+		others.Set(1)
+		others.Set(2)
+		heavy, light := newCgroup(t, cgroupRoot, "heavy", 400), newCgroup(t, cgroupRoot, "light", 100)
+		elsewhere := newCgroup(t, cgroupRoot, "elsewhere", 10000)
+		elsewhere.spin(6)
+		elsewhere.bind(&others)
+		heavy.spin(1)
+		heavy.bind(&first)
+		light.spin(1)
+		light.bind(&first)
+		time.Sleep(time.Second)
+		used := usage(window, heavy, light)
+		ratio := float64(used[0]) / float64(used[1])
+		t.Logf("weight 400 got %.2f times the CPU time of weight 100", ratio)
+		if !(ratio > 1.2) { // about 1 if the slices end
+			t.Error("too little")
+		}
+	})
+
 	// While only one CPU is busy, the global vruntime advances slowly.
 	run("light tasks bound to a CPU wait for about a second", func(t *testing.T) {
 		light, heavy := newCgroup(t, cgroupRoot, "light", 1), newCgroup(t, cgroupRoot, "heavy", 10000)
 		var pinned unix.CPUSet
 		pinned.Set(0)
-		bind := func(c *cgroup) {
-			for _, p := range c.procs {
-				if err := unix.SchedSetaffinity(p.Pid, &pinned); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
 		light.spin(3)
-		bind(light)
+		light.bind(&pinned)
 		heavy.spin(1)
-		bind(heavy)
+		heavy.bind(&pinned)
 		time.Sleep(3 * time.Second)
 		turns := func() (n [3]int64) { // not the CPU time: some kernels do not show that of a very short turn
 			for i, p := range light.procs {
@@ -326,6 +347,16 @@ type cgroup struct {
 	t     *testing.T
 	path  string
 	procs []*os.Process
+}
+
+// bind binds the processes of c to CPUs.
+func (c *cgroup) bind(set *unix.CPUSet) {
+	c.t.Helper()
+	for _, p := range c.procs {
+		if err := unix.SchedSetaffinity(p.Pid, set); err != nil {
+			c.t.Fatal(err)
+		}
+	}
 }
 
 // newCgroup makes a cgroup, with the default weight if weight is 0.
