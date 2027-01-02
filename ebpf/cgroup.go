@@ -1,4 +1,4 @@
-// cgroup v2 cpu.weight, in kernel mode.
+// cgroup v2 cpu.weight, in kernel mode and, if the userspace scheduler asks for it, in user mode.
 //
 // The kernel tells the scheduler of every cgroup with the cpu controller, its weight, and the tasks that move between
 // them. From these the scheduler keeps, for each cgroup, the summed weight of what competes in it: its runnable tasks,
@@ -102,6 +102,11 @@ var runnable_weight uint64 = 0
 //
 //go:section .data.weight
 var root_id uint64 = 0
+
+// usersched_running is how many threads of the userspace scheduler run.
+//
+//go:section .data.weight
+var usersched_running uint64 = 0
 
 // The exported functions here are BPF global functions: the verifier checks each once for all arguments, not anew on each
 // path that leads to it, which is too much for that of Linux 6.12 or 7.0.
@@ -294,8 +299,8 @@ func dropDebt(tctx *taskCtx) {
 // endBoost drops the debt from a task's last turn if it had priority level 0-9 then. It is for when the task goes on
 // without that level: its policy may be gone.
 func endBoost(tctx *taskCtx) {
-	if tctx.Boosted {
-		tctx.Boosted = false
+	if tctx.HadBoost {
+		tctx.HadBoost = false
 		dropDebt(tctx)
 	}
 }
@@ -308,6 +313,10 @@ func deadlineOf(tctx *taskCtx) uint64 {
 	}
 	return tctx.Vruntime + awake
 }
+
+// weighted reports whether BPF orders tasks by weight. In user mode, the userspace scheduler then picks the CPUs and the
+// slices, and may still put a task first.
+func weighted() bool { return kernel_mode || cgroup_weight }
 
 // publishRun records that p runs on cpu.
 func publishRun(cpu int32, p *bpfCoreTaskStruct, tctx *taskCtx, boosted bool) {
@@ -335,7 +344,7 @@ func closeToWeight(cpu int32) {
 }
 
 // noteDisplaced records, for ops.dispatch on cpu, whether the next task takes the CPU from the priority task prev before
-// its time. It can: preempt_lighter may ask for the CPU while it runs a light task, and the request arrive when prev has
+// its time. It can: claim_cpu may ask for the CPU while it runs a light task, and the request arrive when prev has
 // taken over. The kernel enqueues prev after it has picked the next task, too late for prev to preempt that.
 //
 // The kernel calls ops.dispatch only if the local DSQ is empty, so prev does not give way to a task that waits there.
@@ -365,12 +374,14 @@ func takeDisplaced(cpu int32, pid uint32) bool {
 	return true
 }
 
-// recharge charges p, which keeps running on cpu, and brings its scale and what others see up to date.
-func recharge(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) {
+// recharge charges p, which keeps running on cpu, and brings its state and what others see up to date, as if it had been
+// queued again: the global vruntime may have moved on far, and p's deadline would otherwise look ever earlier than those of
+// the tasks that wait. It returns p's deadline.
+func recharge(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) uint64 {
 	charge(tctx, scxBpfNow())
-	endBoost(tctx)
-	tctx.Scale = taskScale(p, tctx)
+	deadline := task_deadline(p, cpu, tctx)
 	publishRun(cpu, p, tctx, false)
+	return deadline
 }
 
 // claim_lighter returns 1 if cpu runs a much lighter task than one with the given scale and deadline, which may then preempt
@@ -395,28 +406,52 @@ func claim_lighter(cpu uint32, scale, deadline, now uint64) int32 {
 	return 1
 }
 
-// preempt_lighter makes a CPU that runs a much lighter task than p take the next task from the DSQs, where p now is with
-// deadline. It looks at nr CPUs from prevCPU on. A task that has used up its share has a late deadline, and preempts nothing.
+// claim_cpu looks for a CPU that runs a much lighter task than p, which p, with the given deadline, may then preempt. It looks
+// at nr CPUs from prevCPU on, and returns the CPU, or -1. A task that has used up its share has a late deadline, and preempts
+// nothing. The caller queues p and kicks the CPU.
 //
-//export preempt_lighter
-func preempt_lighter(p *bpfCoreTaskStruct, prevCPU int32, deadline, nr uint64) int32 {
+//export claim_cpu
+func claim_cpu(p *bpfCoreTaskStruct, prevCPU int32, deadline, nr uint64) int32 {
 	tctx := tryLookupTaskCtx(p)
 	if tctx == nil {
-		return 0
+		return -1
 	}
 	now, scale := scxBpfNow(), tctx.Scale
+	claim := int32(-1)
 	bpf.Loop(uint32(nr), func(i uint64) int64 {
 		cpu := uint32(prevCPU) + uint32(i)
 		if cpu >= uint32(nr_cpu_ids) {
 			cpu -= uint32(nr_cpu_ids)
 		}
 		if bpfKfuncBpfCpumaskTestCpu(cpu, p.CpusPtr) && claim_lighter(cpu, scale, deadline, now) != 0 {
-			bpfKfuncScxBpfKickCpu(int32(cpu), __SCX_KICK_PREEMPT)
+			claim = int32(cpu)
 			return 1
 		}
 		return 0
 	}, 0)
-	return 0
+	return claim
+}
+
+// kickClaimed makes the CPU that claim_cpu found take the next task from the DSQs.
+func kickClaimed(claim int32) {
+	if claim >= 0 {
+		bpfKfuncScxBpfKickCpu(claim, __SCX_KICK_PREEMPT)
+	}
+}
+
+// first_in returns the deadline with which a task is queued in a DSQ if a CPU has been preempted for it before, while it was
+// with the userspace scheduler: before the first one there that may run on cpu, which must not get the CPU instead, unless
+// userspace has put that first.
+//
+//export first_in
+func first_in(dsqID, deadline uint64, cpu int32) uint64 {
+	if bpfKfuncScxBpfDsqNrQueued(dsqID) == 0 {
+		return deadline
+	}
+	if first, _, ok := firstOf(dsqID, cpu); ok && first != 0 && timeBefore(first, deadline) {
+		return first - 1
+	}
+	return deadline
 }
 
 // iterScxDsq is struct bpf_iter_scx_dsq.
@@ -520,6 +555,15 @@ func serveStarved(dsqID uint64, cpu int32, move bool) bool {
 	return served
 }
 
+// extension returns for how long a task that keeps its CPU does so. In user mode it is brief, as a task that wakes up then
+// cannot take the CPU at once, and neither can the userspace scheduler.
+func extension(cpu int32, tctx *taskCtx) uint64 {
+	if !kernel_mode {
+		return minSliceNs
+	}
+	return task_slice(cpu, tctx)
+}
+
 // extendByWeight gives p, the task running on this CPU, more time if it has used its slice up and would be picked again. As
 // for extendPriorityTask, the kernel picks the next task before it enqueues p, so without this a heavy task would give way
 // to a light one at the end of every slice, whatever their weights.
@@ -531,7 +575,7 @@ func extendByWeight(p *bpfCoreTaskStruct) {
 		return
 	}
 	tctx := tryLookupTaskCtx(p)
-	if tctx == nil {
+	if tctx == nil || tctx.Boosted {
 		return
 	}
 	cpu := int32(bpf.GetSmpProcessorID())
@@ -539,15 +583,19 @@ func extendByWeight(p *bpfCoreTaskStruct) {
 	if !ok || serveStarved(sharedDSQ, cpu, false) || serveStarved(cpuToDSQ(cpu), cpu, false) {
 		return
 	}
-	recharge(p, cpu, tctx)
-	if !timeBefore(deadlineOf(tctx), deadline) && (tctx.TurnNs >= fairSlice(cpu, tctx) || heavierFactor*scale <= tctx.Scale) {
+	own := recharge(p, cpu, tctx)
+	// The next task may be one that the userspace scheduler puts first, and so may those that it has yet to dispatch.
+	if !kernel_mode && (deadline == 0 || usersched_running == 0 && userschedHasPendingTasks()) {
 		return
 	}
-	p.Scx.Slice = task_slice(cpu, tctx)
+	if !timeBefore(own, deadline) && (tctx.TurnNs >= fairSlice(cpu, tctx) || heavierFactor*scale <= tctx.Scale) {
+		return
+	}
+	p.Scx.Slice = extension(cpu, tctx)
 }
 
 func goland_quiescent(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
-	if !kernel_mode {
+	if !weighted() {
 		return 0
 	}
 	if tctx := tryLookupTaskCtx(p); tctx != nil && tctx.RunWeight != 0 {

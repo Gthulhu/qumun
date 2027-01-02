@@ -36,8 +36,8 @@ func TestSharedCounters(t *testing.T) {
 	if err := s.SubNrQueued(); err != nil || queued != 1<<32+8 {
 		t.Fatalf("subtract one: queued=%d, error=%v", queued, err)
 	}
-	if err := s.DecNrQueued(1<<32 + 8); err != nil || queued != 0 {
-		t.Fatalf("drain: queued=%d, error=%v", queued, err)
+	if err := s.DecNrQueued(1<<32 + 8); err != nil || queued != 0 || scheduled != 1<<32+8+123 {
+		t.Fatalf("drain: queued=%d, scheduled=%d, error=%v", queued, scheduled, err)
 	}
 	if err := s.SubNrQueued(); err != nil || queued != 0 {
 		t.Fatalf("empty queue: queued=%d, error=%v", queued, err)

@@ -126,6 +126,13 @@ func (s *Sched) EnableKernelMode() {
 	schedbridge.StoreBool(unsafe.Pointer(&C.global_obj.rodata.kernel_mode), true)
 }
 
+// EnableCgroupWeight makes BPF order the tasks that the userspace scheduler dispatches by cgroup v2 cpu.weight, in user
+// mode; kernel mode always does so. The userspace scheduler still picks CPUs and time slices, and tasks that it dispatches
+// with a Vtime of 0 go first. Otherwise BPF ignores Vtime. SetPlugin calls this for the gthulhu plugin. Call it before Start.
+func (s *Sched) EnableCgroupWeight() {
+	schedbridge.StoreBool(unsafe.Pointer(&C.global_obj.rodata.cgroup_weight), true)
+}
+
 func (s *Sched) EnableAdaptiveWakeup() {
 	s.directQueue = true
 	schedbridge.StoreBool(unsafe.Pointer(&C.global_obj.rodata.adaptive_wakeup), true)

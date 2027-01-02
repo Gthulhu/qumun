@@ -8,11 +8,13 @@ package core
 import (
 	"fmt"
 	"log"
+	"log/slog"
 	"syscall"
 	"unsafe"
 
 	"github.com/Gthulhu/plugin/models"
 	"github.com/Gthulhu/plugin/plugin"
+	"github.com/Gthulhu/plugin/plugin/gthulhu"
 	bpf "github.com/aquasecurity/libbpfgo"
 	"github.com/cilium/ebpf"
 	"golang.org/x/sys/unix"
@@ -29,6 +31,7 @@ type Sched struct {
 	uei           *UeiMap
 	rodata        *RodataMap
 	structOps     *bpf.BPFMap
+	link          *bpf.BPFLink // while the scheduler is attached
 	dispatchRing  unsafe.Pointer
 	queue         chan []byte // The map containing tasks that are queued to user space from the kernel.
 	directQueue   bool
@@ -67,8 +70,13 @@ func LoadSched(objPath string) *Sched {
 	return s
 }
 
+// SetPlugin sets the scheduler's policy. In user mode, tasks are also ordered by cpu.weight if it is the gthulhu plugin;
+// for others, the order is theirs to decide. Call it before Start.
 func (s *Sched) SetPlugin(p plugin.CustomScheduler) {
 	s.plugin = p
+	if _, ok := p.(*gthulhu.GthulhuPlugin); ok {
+		s.EnableCgroupWeight()
+	}
 }
 
 func (s *Sched) Start() {
@@ -239,11 +247,19 @@ func (s *Sched) EnableSiblingCpu(lvlId, cpuId, siblingCpuId int32) error {
 }
 
 func (s *Sched) Attach() error {
-	_, err := s.structOps.AttachStructOps()
+	var err error
+	s.link, err = s.structOps.AttachStructOps()
 	return err
 }
 
+// Close detaches the scheduler first: until then it still schedules every task, but nothing dispatches them in user mode.
 func (s *Sched) Close() {
+	if s.link != nil {
+		if err := s.link.Destroy(); err != nil {
+			slog.Warn("detach the scheduler", "error", err)
+		}
+		s.link = nil
+	}
 	if s.queuedRing != nil {
 		closeQueuedRing(s.queuedRing)
 		s.queuedRing = nil
