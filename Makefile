@@ -86,7 +86,7 @@ test-weight: build
 	@vng -r v$(KERNEL_VERSION) --cpus 4 --user root -- \
 		env QUMUN_KERNEL_TEST_OBJ=$(BASEDIR)/ebpf/main.bpf.o ./weight.test -test.v -test.run TestCgroupWeightKernelMode
 	@vng -r v$(KERNEL_VERSION) --cpus 4 --user root -- \
-		env QUMUN_KERNEL_TEST_OBJ=$(BASEDIR)/ebpf/main.bpf.o ./weight.test -test.v -test.run "TestCgroupWeightUserMode|TestUserModeStall"
+		env QUMUN_KERNEL_TEST_OBJ=$(BASEDIR)/ebpf/main.bpf.o ./weight.test -test.v -test.run UserMode
 
 .PHONY: libbpf-uapi
 libbpf-uapi: $(LIBBPF_SRC)
