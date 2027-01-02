@@ -1198,7 +1198,9 @@ func task_deadline(p *bpfCoreTaskStruct, cpu int32, tctx *taskCtx) uint64 {
 		tctx.AwakeVtime = awakeMax
 	}
 	deadline := tctx.Vruntime + tctx.AwakeVtime
-	if scale > average+average/8 {
+	// Of the tasks bound to a CPU, which may together get more than their share of the machine, the heavy ones have the same
+	// limit. Otherwise they would fall behind the light ones there.
+	if scale > average+average/8 || isPCPUTask(p) {
 		if latest := vtime_now + lead; timeBefore(latest, deadline) {
 			deadline = latest
 			if timeBefore(latest, tctx.Vruntime) {
