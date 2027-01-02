@@ -515,6 +515,19 @@ func nextDSQ(cpu int32) (dsqID, deadline, scale uint64, ok bool) {
 	return
 }
 
+// noDSQ is what next_dsq returns if there is no task for the CPU.
+const noDSQ = ^uint64(0)
+
+// next_dsq returns only the DSQ of nextDSQ, or noDSQ. It is a global function for the same reason as serve_starved.
+//
+//export next_dsq
+func next_dsq(cpu int32) uint64 {
+	if dsqID, _, _, ok := nextDSQ(cpu); ok {
+		return dsqID
+	}
+	return noDSQ
+}
+
 func bpfKfuncScxBpfDsqMove(it *iterScxDsq, p *bpfCoreTaskStruct, dsqID, enqFlags uint64) bool
 func bpfKfuncScxBpfDispatchFromDsq(it *iterScxDsq, p *bpfCoreTaskStruct, dsqID, enqFlags uint64) bool
 
@@ -561,6 +574,17 @@ func serveStarved(dsqID uint64, cpu int32, move bool) bool {
 	}
 	bpfKfuncBpfIterScxDsqDestroy(&it)
 	return served
+}
+
+// serve_starved is serveStarved for ops.dispatch: it moves the task, and returns 1 if it did. It is a global function so that the
+// verifier does not check all that follows it in ops.dispatch again for each way through it.
+//
+//export serve_starved
+func serve_starved(dsqID uint64, cpu int32) int32 {
+	if serveStarved(dsqID, cpu, true) {
+		return 1
+	}
+	return 0
 }
 
 // extension returns for how long a task that keeps its CPU does so. In user mode it is brief, as a task that wakes up then
