@@ -40,6 +40,8 @@ const (
 	nsecPerMsec          = 1000000
 	userschedTimerNs     = nsecPerSec / 10
 	userschedPreemptNs   = nsecPerMsec
+	userschedStallNs     = nsecPerSec / 5
+	maxSentScan          = 64 // entries of sent that rescueTasks looks at
 	maxWakeupFreq        = 64
 	starvationMs         = 5000
 	runtimeThresholdNs   = 500000000 // THRESHOLD
@@ -282,6 +284,9 @@ var (
 	vtime_now                 uint64 // the global vruntime, in kernel mode
 	usersched_last_preempt_at uint64
 	usersched_needed          uint32 // whether the userspace scheduler should run
+	usersched_stalled         uint32 // whether BPF does without it, as it has not dispatched a task for userschedStallNs
+	sent_head                 uint64 // how many tasks have been sent to the userspace scheduler
+	sent_tail                 uint64 // none before this one waits for it
 	nr_cpu_ids                uint64
 	priority_last_at          uint64 // when a preemptive priority task was last dispatched
 )
@@ -431,6 +436,9 @@ var (
 	cpu_ctx_stor    = bpf.Map[uint32, cpuCtx]{Type: bpf.MapTypePerCPUArray, MaxEntries: 1}
 	task_ctx_stor   = bpf.Map[int32, taskCtx]{Type: bpf.MapTypeTaskStorage, MapFlags: bpf.FNoPrealloc}
 	usersched_timer = bpf.Map[uint32, userschedTimer]{Type: bpf.MapTypeArray, MaxEntries: 1}
+
+	// sent holds the pids of the last tasks sent to the userspace scheduler, for rescueTasks: the nth is at n % maxEnqueuedTasks.
+	sent = bpf.Map[uint32, int32]{Type: bpf.MapTypeArray, MaxEntries: maxEnqueuedTasks}
 )
 
 // cpuBitmap is a set of CPUs.
@@ -466,6 +474,8 @@ type taskCtx struct {
 	Claimed     bool // a CPU has been preempted for it, but it is still with the userspace scheduler
 	HadBoost    bool // had priority level 0-9, or was Boosted, when it last started
 	Counted     bool // a thread of the userspace scheduler that usersched_running counts
+
+	SentAt uint64 // when it was sent to the userspace scheduler, which has yet to dispatch it, or 0
 }
 
 // userschedTimer is struct usersched_timer, the heartbeat that wakes the userspace scheduler.
@@ -1130,6 +1140,14 @@ func dispatchTask(task *dispatchedTaskCtx) {
 	if p == nil {
 		return // the task exited
 	}
+	usersched_stalled = 0
+	if tctx := tryLookupTaskCtx(p); tctx != nil {
+		if tctx.SentAt == 0 { // it was rescued, or queued without the userspace scheduler since
+			bpfKfuncBpfTaskRelease(p)
+			return
+		}
+		tctx.SentAt = 0
+	}
 	recordDispatchLatency(p)
 	prevCPU := bpfKfuncScxBpfTaskCpu(p)
 
@@ -1324,8 +1342,9 @@ func dispatchTaskKernelMode(p *bpfCoreTaskStruct, dsq uint64, cpu int32, enqFlag
 // dispatchTaskUserMode inserts p into a DSQ without asking the userspace scheduler, in user mode.
 func dispatchTaskUserMode(p *bpfCoreTaskStruct, dsq uint64, cpu int32, slice, enqFlags uint64) {
 	atomic.AddUint64(&nr_kernel_dispatches, 1)
-	if weighted() {
-		if tctx := tryLookupTaskCtx(p); tctx != nil {
+	if tctx := tryLookupTaskCtx(p); tctx != nil {
+		tctx.SentAt = 0
+		if weighted() {
 			deadline := task_deadline(p, cpu, tctx)
 			tctx.Boosted, tctx.Claimed = false, false
 			insertByWeight(p, tctx, dsq, cpu, slice, deadline, enqFlags)
@@ -1446,6 +1465,10 @@ func isQueuedWakeup(p *bpfCoreTaskStruct, enqFlags uint64) bool {
 
 // queueTaskToUserspace sends p to the userspace scheduler, or, when its queue is full, to the shared DSQ.
 func queueTaskToUserspace(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64) {
+	if usersched_stalled != 0 {
+		dispatchTaskUserMode(p, sharedDSQ, prevCPU, default_slice, enqFlags)
+		return
+	}
 	task := (*queuedTaskCtx)(bpf.RingbufReserve(unsafe.Pointer(&queued), uint64(unsafe.Sizeof(queuedTaskCtx{})), 0))
 	if task == nil {
 		schedCongested(p)
@@ -1459,6 +1482,7 @@ func queueTaskToUserspace(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64) 
 			tctx.UserspaceEnqueuedAt = bpf.KtimeGetNs()
 		}
 	}
+	noteSent(p)
 	// Count it before publishing it: the consumer checks nr_queued after taking it.
 	atomic.AddUint64(&nr_queued, 1)
 	bpf.RingbufSubmit(unsafe.Pointer(task), 0)
@@ -1512,6 +1536,75 @@ func enqueueTaskKernelMode(p *bpfCoreTaskStruct, enqFlags uint64) {
 	}
 	dispatchTaskKernelMode(p, sharedDSQ, prevCPU, enqFlags, nr_cpu_ids)
 	bpfKfuncScxBpfKickCpu(prevCPU, __SCX_KICK_IDLE)
+}
+
+// noteSent records that p waits for the userspace scheduler.
+func noteSent(p *bpfCoreTaskStruct) {
+	tctx := tryLookupTaskCtx(p)
+	if tctx == nil {
+		return
+	}
+	tctx.SentAt = scxBpfNow()
+	key, pid := uint32(atomic.AddUint64(&sent_head, 1)-1)%maxEnqueuedTasks, p.Pid
+	sent.Update(&key, &pid, bpf.Any)
+}
+
+// oldestSent advances sent_tail past the tasks that no longer wait for the userspace scheduler, and reports whether the
+// first that does has waited for userschedStallNs.
+func oldestSent() bool {
+	now := scxBpfNow()
+	for range bpf.For(0, maxEnqueuedTasks) {
+		if sent_tail == sent_head {
+			return false
+		}
+		if sent_head-sent_tail > maxEnqueuedTasks {
+			sent_tail = sent_head - maxEnqueuedTasks
+		}
+		waits, late := sentTask(uint32(sent_tail), now, false)
+		if waits {
+			return late
+		}
+		sent_tail++
+	}
+	return false
+}
+
+// sentTask looks at the nth task sent to the userspace scheduler: whether it still waits for it, and has for userschedStallNs.
+// In that case it can move it to the shared DSQ.
+func sentTask(n uint32, now uint64, rescue bool) (waits, late bool) {
+	key := n % maxEnqueuedTasks
+	pid := sent.Lookup(&key)
+	if pid == nil {
+		return false, false
+	}
+	p := bpfKfuncBpfTaskFromPid(*pid)
+	if p == nil {
+		return false, false
+	}
+	if tctx := tryLookupTaskCtx(p); tctx != nil && tctx.SentAt != 0 {
+		waits, late = true, timeDelta(now, tctx.SentAt) >= userschedStallNs
+		if late && rescue {
+			dispatchTaskUserMode(p, sharedDSQ, bpfKfuncScxBpfTaskCpu(p), default_slice, 0)
+		}
+	}
+	bpfKfuncBpfTaskRelease(p)
+	return waits, late
+}
+
+// rescueTasks moves the tasks that the userspace scheduler has not dispatched for userschedStallNs to the shared DSQ.
+//
+// The userspace scheduler can wait for a task that waits for it. To create a thread, which the Go runtime does at any time, it
+// needs the kernel's cgroup lock. What moves a process to another cgroup, as every container start does, can lose its CPU
+// while it holds that lock. Without this, the kernel would eject the scheduler after 5 seconds.
+func rescueTasks() {
+	now := scxBpfNow()
+	for i := range bpf.For(0, maxSentScan) {
+		n := sent_tail + uint64(i)
+		if n >= sent_head || bpfKfuncScxBpfDispatchNrSlots() <= 1 {
+			return
+		}
+		sentTask(uint32(n), now, true)
+	}
 }
 
 // enqueueUserschedTask queues the userspace scheduler, which runs on an idle CPU when it has work.
@@ -1651,6 +1744,10 @@ func goland_dispatch(ctx unsafe.Pointer, cpu int32, prev *bpfCoreTaskStruct) int
 		dbgMsg("User ringbuf drain error: %d\x00", uint64(ret))
 	}
 
+	if usersched_stalled != 0 {
+		rescueTasks()
+	}
+
 	// Run the userspace scheduler if it has work, up to maxUserschedDispatch threads of it.
 	if userschedHasPendingTasks() {
 		consumed := 0
@@ -1735,6 +1832,7 @@ func goland_running(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 		return 0
 	}
 	tctx.StartTs = scxBpfNow()
+	tctx.SentAt = 0
 	if weighted() {
 		tctx.TurnNs = 0
 		// The global vruntime must not fall behind what waits, or new tasks would run for long to catch up. p had the
@@ -1812,7 +1910,7 @@ func goland_init_task(ctx unsafe.Pointer, p *bpfCoreTaskStruct, args *bpfCoreScx
 }
 
 // userschedTimerFn wakes the userspace scheduler when it has not run for a timer period, so an idle system does
-// not trip the sched_ext watchdog, and rearms the timer.
+// not trip the sched_ext watchdog, notices when it has stalled, and rearms the timer.
 func userschedTimerFn(_ *bpf.Map[uint32, userschedTimer], _ *uint32, t *userschedTimer) int32 {
 	if timeDelta(scxBpfNow(), usersched_last_run_at) >= userschedTimerNs {
 		bpfKfuncBpfRcuReadLock()
@@ -1822,6 +1920,14 @@ func userschedTimerFn(_ *bpf.Map[uint32, userschedTimer], _ *uint32, t *usersche
 			bpfKfuncBpfTaskRelease(p)
 		}
 		bpfKfuncBpfRcuReadUnlock()
+	}
+	if oldestSent() {
+		usersched_stalled = 1
+		for cpu := range bpf.For(0, int32(nr_cpu_ids)) {
+			bpfKfuncScxBpfKickCpu(cpu, __SCX_KICK_IDLE)
+		}
+	} else if nr_queued == 0 {
+		usersched_stalled = 0
 	}
 	if t.Timer.Start(userschedTimerNs, 0) != 0 {
 		scxBpfError(&fmtStatsTimerArm)

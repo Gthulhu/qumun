@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -58,12 +59,98 @@ func TestCgroupWeightKernelMode(t *testing.T) {
 // TestCgroupWeightUserMode checks the same in user mode with the gthulhu plugin.
 func TestCgroupWeightUserMode(t *testing.T) { testCgroupWeight(t, attachUserMode) }
 
+// pauseLoop makes the loop of attachUserMode dispatch nothing.
+var pauseLoop atomic.Bool
+
+// TestUserModeStall checks that the scheduler keeps running tasks while its userspace part cannot. The kernel would eject it
+// after 5 seconds.
+func TestUserModeStall(t *testing.T) {
+	obj := os.Getenv("QUMUN_KERNEL_TEST_OBJ")
+	if obj == "" {
+		t.Skip("QUMUN_KERNEL_TEST_OBJ is not set")
+	}
+	enableCPU(t, cgroupRoot)
+
+	t.Run("the loop stops", func(t *testing.T) {
+		tasks := newCgroup(t, cgroupRoot, "tasks", 100)
+		tasks.spin(2 * runtime.NumCPU())
+		s := attachUserMode(t, obj)
+		time.Sleep(time.Second)
+		pauseLoop.Store(true)
+		defer pauseLoop.Store(false)
+		time.Sleep(time.Second)
+		before := make([]int64, len(tasks.procs))
+		for i, p := range tasks.procs {
+			before[i], _ = schedstat(t, p.Pid)
+		}
+		time.Sleep(6 * time.Second)
+		checkAttached(t, s)
+		for i, p := range tasks.procs {
+			after, _ := schedstat(t, p.Pid)
+			ran := time.Duration(after - before[i])
+			t.Logf("task %d ran for %v of 6 s without the loop", i, ran)
+			if ran < time.Second {
+				t.Error("too little")
+			}
+		}
+		dispatched := func() uint64 {
+			bss, err := s.GetBssData()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return bss.Nr_user_dispatches
+		}
+		n := dispatched()
+		pauseLoop.Store(false)
+		time.Sleep(time.Second)
+		if more := dispatched() - n; more == 0 {
+			t.Error("the loop dispatches nothing after it goes on")
+		} else {
+			t.Logf("the loop dispatched %d tasks in the second after it went on", more)
+		}
+	})
+
+	// To create a thread, the Go runtime has to wait for the lock that a move between cgroups holds. What moves can wait for
+	// the loop, which may need that thread.
+	t.Run("processes change their cgroup", func(t *testing.T) {
+		b := newCgroup(t, cgroupRoot, "b", 100)
+		a := newCgroup(t, cgroupRoot, "a", 100)
+		a.spin(runtime.NumCPU())
+		// Each move is by a new process, which also takes the lock when it starts.
+		const moves = `while [ -e "$2" ]; do (for g in "$0" "$1" ` + cgroupRoot + `; do echo $BASHPID > $g/cgroup.procs; done); done`
+		goOn := filepath.Join(t.TempDir(), "go-on")
+		if err := os.WriteFile(goOn, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			c := exec.Command("bash", "-c", moves, a.path, b.path, goOn)
+			if err := c.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer c.Wait()
+		}
+		defer os.Remove(goOn)
+
+		for range 3 { // most ejections come soon after attaching
+			t.Run("", func(t *testing.T) {
+				s := attachUserMode(t, obj)
+				for end := time.Now().Add(9 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+					// The thread of a goroutine that ends while locked to it exits, so the runtime has to create others.
+					go func() { runtime.LockOSThread(); time.Sleep(time.Millisecond) }()
+				}
+				checkAttached(t, s)
+			})
+		}
+	})
+}
+
 // attachUserMode starts the scheduler of the BPF object obj in user mode with the gthulhu plugin, and a loop like that of
 // Gthulhu that dispatches its tasks. Both end with the test.
 func attachUserMode(t *testing.T, obj string) *core.Sched {
 	// This process also starts others. If the Go runtime stops the world meanwhile, for a garbage collection or to adapt
 	// GOMAXPROCS, it waits until the new process calls exec, which waits for the stopped loop to schedule it.
-	debug.SetGCPercent(-1)
+	gcPercent := debug.SetGCPercent(-1)
+	t.Cleanup(func() { debug.SetGCPercent(gcPercent) })
 	runtime.GOMAXPROCS(runtime.NumCPU())
 	s := core.LoadSched(obj)
 	if err := util.ImportScxEnums(); err != nil {
@@ -88,6 +175,10 @@ func attachUserMode(t *testing.T, obj string) *core.Sched {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		for ctx.Err() == nil {
+			if pauseLoop.Load() {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
 			if err := dispatchOne(ctx, s, minSlice); err != nil {
 				t.Error(err)
 				return
