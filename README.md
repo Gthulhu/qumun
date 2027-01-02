@@ -49,13 +49,8 @@ Busy CPUs are divided by cgroup v2 `cpu.weight`, which Kubernetes sets from CPU 
 - A task's weight is its nice weight times, for each cgroup from its own up to the root, the cgroup's `cpu.weight` over the
   weight of what is runnable in that cgroup. More threads in a pod do not give it more CPU time.
 - The share is of the whole machine. EEVDF divides each CPU by itself and then balances the load.
-- A waking task preempts one of less than half its weight, unless it has used up its share.
-- A task preempts one of similar weight that has run for at least 5 ms longer since it last slept (counted up to 40 ms), once
-  that has had the CPU for 5 ms.
-- A task whose previous burst took 15 ms or more, or whose current one has reached 40 ms, does neither. It waits for the end
-  of a slice.
-- **Known problem:** a thread that falls behind and works without sleeping has a long burst too, so the last two rules slow it
-  down further. A policy of level 0-9 prevents that.
+- A waking task preempts one of less than half its weight, unless it has used up its share. Tasks of similar weight do not
+  preempt each other.
 - Light tasks run at least about once a second, however heavy the others are.
 - Priority levels of a policy come on top: a task of level 0-9 preempts whatever its weight is, and levels 10-20 still move
   a task forward in the queue. Lower is stronger.

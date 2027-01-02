@@ -1093,7 +1093,7 @@ func insertDispatched(p *bpfCoreTaskStruct, task *dispatchedTaskCtx, dsq uint64,
 		if tctx := tryLookupTaskCtx(p); tctx != nil {
 			cpu := bpfKfuncScxBpfTaskCpu(p)
 			deadline := task_deadline(p, cpu, tctx)
-			claim, claimed := int32(0), tctx.Claimed
+			claim, claimed := int32(-1), tctx.Claimed
 			tctx.Claimed, tctx.Boosted = false, task.Vtime == 0
 			if dsq == sharedDSQ && !claimed {
 				claim = claim_cpu(p, cpu, deadline, claimableCPUs(p))
@@ -1106,7 +1106,10 @@ func insertDispatched(p *bpfCoreTaskStruct, task *dispatchedTaskCtx, dsq uint64,
 				dropDebt(tctx)
 				deadline = 0
 			}
-			insertByWeight(p, tctx, dsq, cpu, slice, deadline, enqFlags, claimed || claim >= claimEqual)
+			if claimed {
+				deadline = first_in(dsq, deadline)
+			}
+			insertByWeight(p, tctx, dsq, cpu, slice, deadline, enqFlags)
 			kickClaimed(claim)
 			return
 		}
@@ -1286,13 +1289,9 @@ func task_slice(cpu int32, tctx *taskCtx) uint64 {
 
 func isPCPUTask(p *bpfCoreTaskStruct) bool { return p.NrCpusAllowed == 1 || isMigrationDisabled(p) }
 
-// insertByWeight inserts p into a DSQ with its deadline, or, if first is set, before the first task of the DSQ. slice is
-// p's time slice, or 0 for that of kernel mode.
-func insertByWeight(p *bpfCoreTaskStruct, tctx *taskCtx, dsq uint64, cpu int32, slice, deadline, enqFlags uint64, first bool) {
+// insertByWeight inserts p into a DSQ with its deadline. slice is p's time slice, or 0 for that of kernel mode.
+func insertByWeight(p *bpfCoreTaskStruct, tctx *taskCtx, dsq uint64, cpu int32, slice, deadline, enqFlags uint64) {
 	tctx.InShared, tctx.QueuedAt = dsq == sharedDSQ, scxBpfNow()
-	if first {
-		deadline = first_in(dsq, deadline)
-	}
 	if slice == 0 {
 		slice = task_slice(cpu, tctx)
 	}
@@ -1307,11 +1306,11 @@ func dispatchTaskKernelMode(p *bpfCoreTaskStruct, dsq uint64, cpu int32, enqFlag
 		scxBpfDsqInsertVtime(p, dsq, default_slice, vtime_now, enqFlags)
 	} else {
 		deadline := task_deadline(p, cpu, tctx) // before task_slice, for the scale
-		claim := int32(0)
+		claim := int32(-1)
 		if nr != 0 {
 			claim = claim_cpu(p, cpu, deadline, nr)
 		}
-		insertByWeight(p, tctx, dsq, cpu, 0, deadline, enqFlags, claim >= claimEqual)
+		insertByWeight(p, tctx, dsq, cpu, 0, deadline, enqFlags)
 		kickClaimed(claim)
 	}
 	atomic.AddUint64(&nr_kernel_dispatches, 1)
@@ -1322,7 +1321,7 @@ func dispatchTaskUserMode(p *bpfCoreTaskStruct, dsq uint64, cpu int32, slice, en
 	atomic.AddUint64(&nr_kernel_dispatches, 1)
 	if weighted() {
 		if tctx := tryLookupTaskCtx(p); tctx != nil {
-			insertByWeight(p, tctx, dsq, cpu, slice, task_deadline(p, cpu, tctx), enqFlags, false)
+			insertByWeight(p, tctx, dsq, cpu, slice, task_deadline(p, cpu, tctx), enqFlags)
 			return
 		}
 	}
@@ -1460,7 +1459,7 @@ func queueTaskToUserspace(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64) 
 		// The CPU that p may preempt runs the userspace scheduler first, which would otherwise wait for a slice to end.
 		if tctx := tryLookupTaskCtx(p); tctx != nil {
 			claim := claim_cpu(p, prevCPU, task_deadline(p, prevCPU, tctx), claimableCPUs(p))
-			tctx.Claimed = claim != 0
+			tctx.Claimed = claim >= 0
 			kickClaimed(claim)
 		}
 	}
@@ -1608,7 +1607,7 @@ func dispatchByWeight(cpu int32, prev *bpfCoreTaskStruct) {
 	if serveStarved(sharedDSQ, cpu, true) || serveStarved(cpuToDSQ(cpu), cpu, true) {
 		return
 	}
-	if dsq, _, _, _, ok := nextDSQ(cpu); ok && scxBpfDsqMoveToLocal(dsq, 0) {
+	if dsq, _, _, ok := nextDSQ(cpu); ok && scxBpfDsqMoveToLocal(dsq, 0) {
 		return
 	}
 	// The task is gone, or cannot run here.
@@ -1679,7 +1678,7 @@ func goland_runnable(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 	if tctx == nil {
 		return 0
 	}
-	if adaptive_wakeup || weighted() {
+	if adaptive_wakeup {
 		tctx.PreviousBurstRuntime = tctx.ExecRuntime
 	}
 	tctx.ExecRuntime = 0

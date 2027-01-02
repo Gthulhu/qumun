@@ -292,18 +292,6 @@ func testCgroupWeight(t *testing.T, attach func(*testing.T, string) *core.Sched)
 		}
 	})
 
-	// All are in one cgroup, so of equal weight, and there is no lighter task to preempt.
-	run("a short burst preempts a long one of equal weight", func(t *testing.T) {
-		same := newCgroup(t, cgroupRoot, "same", 100)
-		same.spin(cpus)
-		time.Sleep(time.Second)
-		late := startPeriodic(same, 1000, 5*time.Millisecond, 500*time.Microsecond).wait()
-		t.Logf("%d of 1000 periods of 5 ms with 0.5 ms of work ended after more than 10 ms", late)
-		if late > 50 {
-			t.Error("too many")
-		}
-	})
-
 	// A heavy task that a priority task preempts looks for a CPU with a light one, which another priority task may be taking
 	// over at that moment. That one must not lose the CPU to the heavy task for a whole slice. With as many priority tasks
 	// as CPUs, there is often nowhere else to go.
@@ -511,8 +499,8 @@ func (p *periodic) wait() (late int) {
 	return late
 }
 
-// runPeriodic uses the CPU for the time work in every period, n times, and prints how often the work ended more than two
-// periods after it was due. All its processes wake at the same time.
+// runPeriodic uses the CPU for the time work in every period, n times, and prints how often the work ended more than 20 ms
+// after it was due. All its processes wake at the same time.
 func runPeriodic(n int, every, work time.Duration) {
 	late := 0
 	due := monotonic()
@@ -520,7 +508,7 @@ func runPeriodic(n int, every, work time.Duration) {
 		due += int64(every) - due%int64(every)
 		sleepThread(time.Duration(due - monotonic()))
 		spinCPU(work)
-		if now := monotonic(); now-due > int64(2*every) {
+		if now := monotonic(); now-due > int64(20*time.Millisecond) {
 			late++
 			due = now // do not let one late period make the next ones late
 		}

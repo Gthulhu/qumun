@@ -46,14 +46,6 @@ const (
 	minSliceNs      = nsecPerMsec    // the tick is no finer
 	// minLightSliceNs is the shortest slice a task gets for being light, about the base slice of EEVDF.
 	minLightSliceNs = 3 * nsecPerMsec
-
-	// A task that has run for shorter since its last sleep than another of similar weight, by burstMarginNs, preempts it
-	// once that has had the CPU for minTurnNs. Bursts count up to maxBurstNs, so tasks that never sleep are all alike.
-	burstMarginNs = 5 * nsecPerMsec
-	minTurnNs     = 5 * nsecPerMsec
-	maxBurstNs    = 40 * nsecPerMsec
-	// longBurstNs is the length of the previous burst from which on a task waits for the end of others' slices.
-	longBurstNs = 15 * nsecPerMsec
 )
 
 type bpfCoreKernfsNode struct {
@@ -91,8 +83,6 @@ type cpuRun struct {
 	Scale     uint64 // 0 if it may not be preempted by weight
 	Deadline  uint64 // when it started, or was last charged
 	StartTs   uint64
-	BurstAt   uint64 // the burst and the turn of the task last as long as if they had begun then, without breaks
-	TurnAt    uint64 // later if a task has claimed the CPU
 	Displaced uint32 // the priority task that ops.dispatch took the CPU from before its time, or 0
 	_         uint32
 }
@@ -327,23 +317,6 @@ func deadlineOf(tctx *taskCtx) uint64 {
 // slices, and may still put a task first.
 func weighted() bool { return kernel_mode || cgroup_weight }
 
-// isLongRunner reports whether a task runs in long bursts, and so gains little from preempting others. A task whose previous
-// burst was short is given some time to catch up if it falls behind.
-func isLongRunner(tctx *taskCtx) bool {
-	return tctx.PreviousBurstRuntime >= longBurstNs || tctx.ExecRuntime >= maxBurstNs
-}
-
-// isShorterBurst reports whether a burst is so much shorter than that of a running task that its task goes first.
-func isShorterBurst(burst, running uint64) bool {
-	if running > maxBurstNs {
-		running = maxBurstNs
-	}
-	return burst+burstMarginNs <= running
-}
-
-// isSimilarScale reports whether neither task is much heavier.
-func isSimilarScale(a, b uint64) bool { return a < heavierFactor*b && b < heavierFactor*a }
-
 // publishRun records that p runs on cpu.
 func publishRun(cpu int32, p *bpfCoreTaskStruct, tctx *taskCtx, boosted bool) {
 	key := uint32(cpu)
@@ -352,7 +325,6 @@ func publishRun(cpu int32, p *bpfCoreTaskStruct, tctx *taskCtx, boosted bool) {
 		return
 	}
 	run.Deadline, run.StartTs = deadlineOf(tctx), tctx.StartTs
-	run.BurstAt, run.TurnAt = tctx.StartTs-tctx.ExecRuntime, tctx.StartTs-tctx.TurnNs
 	run.Displaced = 0
 	if boosted || (isKthread(p) && p.NrCpusAllowed == 1) {
 		run.Scale = 0
@@ -361,8 +333,8 @@ func publishRun(cpu int32, p *bpfCoreTaskStruct, tctx *taskCtx, boosted bool) {
 	}
 }
 
-// closeToWeight makes claim_lighter and claim_equal leave cpu alone, which a priority task takes over. The task will do so
-// itself when it starts, but others may look before.
+// closeToWeight makes claim_lighter leave cpu alone, which a priority task takes over. The task will do so itself when it
+// starts, but others may look before.
 func closeToWeight(cpu int32) {
 	key := uint32(cpu)
 	if run := cpu_runs.Lookup(&key); run != nil {
@@ -430,69 +402,28 @@ func claim_lighter(cpu uint32, scale, deadline, now uint64) int32 {
 	if !atomic.CompareAndSwapUint64(&run.Scale, running, scale) {
 		return 0
 	}
-	run.TurnAt = now // the claiming task's turn: see claim_equal
 	return 1
 }
 
-// claim_equal returns 1 if cpu runs a task of similar weight that a task with the given scale and burst may preempt, and
-// records that it does. The turn that begins then keeps others from claiming the CPU too.
-//
-//export claim_equal
-func claim_equal(cpu uint32, scale, burst, now uint64) int32 {
-	run := cpu_runs.Lookup(&cpu)
-	if run == nil {
-		return 0
-	}
-	running, turnAt := run.Scale, run.TurnAt
-	if running == 0 || !isSimilarScale(scale, running) || timeDelta(now, turnAt) < minTurnNs ||
-		!isShorterBurst(burst, uint64(timeDelta(now, run.BurstAt))) {
-		return 0
-	}
-	if !atomic.CompareAndSwapUint64(&run.TurnAt, turnAt, now) {
-		return 0
-	}
-	return 1
-}
-
-const (
-	claimLighter = 1 << 16
-	claimEqual   = 2 << 16
-)
-
-// claim_cpu looks for a CPU that p, with the given deadline, may preempt: first one that runs a much lighter task, unless p
-// has used up its share and so has a late deadline, and then one that runs a task of similar weight in a much longer burst.
-// It looks at nr CPUs from prevCPU on, and returns the CPU plus claimLighter or claimEqual, or 0. The caller queues p and
-// kicks the CPU.
+// claim_cpu looks for a CPU that runs a much lighter task than p, which p, with the given deadline, may then preempt. It looks
+// at nr CPUs from prevCPU on, and returns the CPU, or -1. A task that has used up its share has a late deadline, and preempts
+// nothing. The caller queues p and kicks the CPU.
 //
 //export claim_cpu
 func claim_cpu(p *bpfCoreTaskStruct, prevCPU int32, deadline, nr uint64) int32 {
 	tctx := tryLookupTaskCtx(p)
-	if tctx == nil || isLongRunner(tctx) {
-		return 0
+	if tctx == nil {
+		return -1
 	}
-	now, scale, burst := scxBpfNow(), tctx.Scale, tctx.ExecRuntime
-	claim := int32(0)
+	now, scale := scxBpfNow(), tctx.Scale
+	claim := int32(-1)
 	bpf.Loop(uint32(nr), func(i uint64) int64 {
 		cpu := uint32(prevCPU) + uint32(i)
 		if cpu >= uint32(nr_cpu_ids) {
 			cpu -= uint32(nr_cpu_ids)
 		}
 		if bpfKfuncBpfCpumaskTestCpu(cpu, p.CpusPtr) && claim_lighter(cpu, scale, deadline, now) != 0 {
-			claim = int32(cpu) | claimLighter
-			return 1
-		}
-		return 0
-	}, 0)
-	if claim != 0 {
-		return claim
-	}
-	bpf.Loop(uint32(nr), func(i uint64) int64 {
-		cpu := uint32(prevCPU) + uint32(i)
-		if cpu >= uint32(nr_cpu_ids) {
-			cpu -= uint32(nr_cpu_ids)
-		}
-		if bpfKfuncBpfCpumaskTestCpu(cpu, p.CpusPtr) && claim_equal(cpu, scale, burst, now) != 0 {
-			claim = int32(cpu) | claimEqual
+			claim = int32(cpu)
 			return 1
 		}
 		return 0
@@ -502,20 +433,21 @@ func claim_cpu(p *bpfCoreTaskStruct, prevCPU int32, deadline, nr uint64) int32 {
 
 // kickClaimed makes the CPU that claim_cpu found take the next task from the DSQs.
 func kickClaimed(claim int32) {
-	if claim != 0 {
-		bpfKfuncScxBpfKickCpu(claim&(claimLighter-1), __SCX_KICK_PREEMPT)
+	if claim >= 0 {
+		bpfKfuncScxBpfKickCpu(claim, __SCX_KICK_PREEMPT)
 	}
 }
 
-// first_in returns the deadline with which a task that preempts one of similar weight is queued in a DSQ: before the first
-// one there, which may be a light one and must not get the CPU instead, unless userspace has put that first.
+// first_in returns the deadline with which a task is queued in a DSQ if a CPU has been preempted for it before, while it was
+// with the userspace scheduler: before the first one there, which must not get the CPU instead, unless userspace has put
+// that first.
 //
 //export first_in
 func first_in(dsqID, deadline uint64) uint64 {
 	if bpfKfuncScxBpfDsqNrQueued(dsqID) == 0 {
 		return deadline
 	}
-	if first, _, _, ok := firstOf(dsqID); ok && first != 0 && timeBefore(first, deadline) {
+	if first, _, ok := firstOf(dsqID); ok && first != 0 && timeBefore(first, deadline) {
 		return first - 1
 	}
 	return deadline
@@ -530,35 +462,31 @@ func bpfKfuncBpfIterScxDsqNew(it *iterScxDsq, dsqID, flags uint64) int32
 func bpfKfuncBpfIterScxDsqNext(it *iterScxDsq) *bpfCoreTaskStruct
 func bpfKfuncBpfIterScxDsqDestroy(it *iterScxDsq)
 
-// firstOf returns the deadline and scale of the first task of a DSQ, its burst, which is as long as can be if it may not
-// preempt others, and whether there is one.
-func firstOf(dsqID uint64) (deadline, scale, burst uint64, ok bool) {
+// firstOf returns the deadline and scale of the first task of a DSQ, and whether there is one.
+func firstOf(dsqID uint64) (deadline, scale uint64, ok bool) {
 	var it iterScxDsq
 	bpfKfuncBpfIterScxDsqNew(&it, dsqID, 0)
 	if p := bpfKfuncBpfIterScxDsqNext(&it); p != nil {
-		deadline, scale, burst, ok = p.Scx.DsqVtime, scaleOne, maxBurstNs, true
+		deadline, scale, ok = p.Scx.DsqVtime, scaleOne, true
 		if tctx := task_ctx_stor.TaskStorageGet(unsafe.Pointer(p), nil, 0); tctx != nil {
 			scale = tctx.Scale
-			if !isLongRunner(tctx) {
-				burst = tctx.ExecRuntime
-			}
 		}
 	}
 	bpfKfuncBpfIterScxDsqDestroy(&it)
 	return
 }
 
-// nextDSQ returns which of the two DSQs that cpu serves has the task with the earliest deadline, and what firstOf
-// returns for it.
-func nextDSQ(cpu int32) (dsqID, deadline, scale, burst uint64, ok bool) {
+// nextDSQ returns which of the two DSQs that cpu serves has the task with the earliest deadline, and that task's deadline
+// and scale.
+func nextDSQ(cpu int32) (dsqID, deadline, scale uint64, ok bool) {
 	if bpfKfuncScxBpfDsqNrQueued(sharedDSQ) != 0 {
 		dsqID = sharedDSQ
-		deadline, scale, burst, ok = firstOf(sharedDSQ)
+		deadline, scale, ok = firstOf(sharedDSQ)
 	}
 	own := cpuToDSQ(cpu)
 	if bpfKfuncScxBpfDsqNrQueued(own) != 0 {
-		if d, sc, bu, found := firstOf(own); found && (!ok || !timeBefore(deadline, d)) {
-			return own, d, sc, bu, true
+		if d, sc, found := firstOf(own); found && (!ok || !timeBefore(deadline, d)) {
+			return own, d, sc, true
 		}
 	}
 	return
@@ -614,24 +542,14 @@ func extension(cpu int32, tctx *taskCtx) uint64 {
 	return task_slice(cpu, tctx)
 }
 
-// yieldsToShorter reports whether the task that runs on cpu has had its turn and the next one is in a much shorter burst.
-func yieldsToShorter(cpu int32, tctx *taskCtx) bool {
-	run := timeDelta(scxBpfNow(), tctx.StartTs)
-	if run < 0 || tctx.TurnNs+uint64(run) < minTurnNs || tctx.ExecRuntime+uint64(run) < burstMarginNs {
-		return false
-	}
-	_, _, scale, burst, ok := nextDSQ(cpu)
-	return ok && isSimilarScale(scale, tctx.Scale) && isShorterBurst(burst, tctx.ExecRuntime+uint64(run))
-}
-
 // extendByWeight gives p, the task running on this CPU, more time if it has used its slice up and would be picked again. As
 // for extendPriorityTask, the kernel picks the next task before it enqueues p, so without this a heavy task would give way
 // to a light one at the end of every slice, whatever their weights.
 //
 // A light task has a shorter slice, so that heavier ones get their turn soon. If the next task is not heavier, it runs on
-// for as long as its slice would be without weights. It does not if the next task would preempt it were it queued now.
+// for as long as its slice would be without weights.
 func extendByWeight(p *bpfCoreTaskStruct) {
-	if bpfKfuncScxBpfDsqNrQueued(__SCX_DSQ_LOCAL) != 0 || priorityLevel(uint32(p.Pid)) < 10 {
+	if p.Scx.Slice != 0 || bpfKfuncScxBpfDsqNrQueued(__SCX_DSQ_LOCAL) != 0 || priorityLevel(uint32(p.Pid)) < 10 {
 		return
 	}
 	tctx := tryLookupTaskCtx(p)
@@ -639,23 +557,13 @@ func extendByWeight(p *bpfCoreTaskStruct) {
 		return
 	}
 	cpu := int32(bpf.GetSmpProcessorID())
-	if p.Scx.Slice != 0 {
-		// A short burst that found all CPUs early in their turns when it was queued does not wait for the end of a slice.
-		if yieldsToShorter(cpu, tctx) {
-			p.Scx.Slice = 0
-		}
-		return
-	}
-	_, deadline, scale, burst, ok := nextDSQ(cpu)
+	_, deadline, scale, ok := nextDSQ(cpu)
 	if !ok || serveStarved(sharedDSQ, cpu, false) || serveStarved(cpuToDSQ(cpu), cpu, false) {
 		return
 	}
 	own := recharge(p, cpu, tctx)
 	// The next task may be one that the userspace scheduler puts first, and so may those that it has yet to dispatch.
 	if !kernel_mode && (deadline == 0 || usersched_running == 0 && userschedHasPendingTasks()) {
-		return
-	}
-	if tctx.TurnNs >= minTurnNs && isSimilarScale(scale, tctx.Scale) && isShorterBurst(burst, tctx.ExecRuntime) {
 		return
 	}
 	if !timeBefore(own, deadline) && (tctx.TurnNs >= fairSlice(cpu, tctx) || heavierFactor*scale <= tctx.Scale) {
