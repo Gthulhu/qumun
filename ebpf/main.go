@@ -465,6 +465,7 @@ type taskCtx struct {
 	Boosted     bool // the userspace scheduler puts it first
 	Claimed     bool // a CPU has been preempted for it, but it is still with the userspace scheduler
 	HadBoost    bool // had priority level 0-9, or was Boosted, when it last started
+	Counted     bool // a thread of the userspace scheduler that usersched_running counts
 }
 
 // userschedTimer is struct usersched_timer, the heartbeat that wakes the userspace scheduler.
@@ -799,6 +800,7 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 			if tctx := tryLookupTaskCtx(p); tctx != nil {
 				tctx.Scale = taskScale(p, tctx)
 				endBoost(tctx)
+				tctx.Boosted = false
 				vtime = tctx.Vruntime
 				// Not InShared: with its reduction, p can start before tasks that are behind it.
 				tctx.InShared, tctx.QueuedAt = false, scxBpfNow()
@@ -846,6 +848,7 @@ func handlePriorityTask(p *bpfCoreTaskStruct, prevCPU int32, enqFlags uint64, di
 		if tctx := tryLookupTaskCtx(p); tctx != nil {
 			tctx.Scale = taskScale(p, tctx)
 			dropDebt(tctx)
+			tctx.Boosted = false // its level says so
 		}
 	}
 	priority_last_at = scxBpfNow()
@@ -1323,7 +1326,9 @@ func dispatchTaskUserMode(p *bpfCoreTaskStruct, dsq uint64, cpu int32, slice, en
 	atomic.AddUint64(&nr_kernel_dispatches, 1)
 	if weighted() {
 		if tctx := tryLookupTaskCtx(p); tctx != nil {
-			insertByWeight(p, tctx, dsq, cpu, slice, task_deadline(p, cpu, tctx), enqFlags)
+			deadline := task_deadline(p, cpu, tctx)
+			tctx.Boosted, tctx.Claimed = false, false
+			insertByWeight(p, tctx, dsq, cpu, slice, deadline, enqFlags)
 			return
 		}
 	}
@@ -1714,7 +1719,10 @@ func goland_running(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 	if !kernel_mode && isBelongUserschedTask(p) {
 		usersched_last_run_at = scxBpfNow()
 		if weighted() {
-			atomic.AddUint64(&usersched_running, 1)
+			if tctx := tryLookupTaskCtx(p); tctx != nil && !tctx.Counted {
+				tctx.Counted = true
+				atomic.AddUint64(&usersched_running, 1)
+			}
 			closeToWeight(cpu)
 		}
 		return 0
@@ -1747,7 +1755,9 @@ func goland_stopping(ctx unsafe.Pointer, p *bpfCoreTaskStruct) int32 {
 	now := scxBpfNow()
 
 	if !kernel_mode && isBelongUserschedTask(p) {
-		if weighted() && usersched_running != 0 { // 0 if p already ran when the scheduler started
+		// It is not counted if it already ran when the scheduler started.
+		if tctx := tryLookupTaskCtx(p); tctx != nil && tctx.Counted {
+			tctx.Counted = false
 			atomicDec(&usersched_running)
 		}
 		if nr_scheduled+nr_queued == 0 {
