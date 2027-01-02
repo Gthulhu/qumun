@@ -122,6 +122,7 @@ func (s *Sched) SetBuiltinIdle(enabled bool) {
 }
 
 func (s *Sched) EnableKernelMode() {
+	s.kernelMode = true
 	schedbridge.StoreBool(unsafe.Pointer(&C.global_obj.rodata.kernel_mode), true)
 }
 

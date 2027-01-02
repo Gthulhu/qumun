@@ -71,6 +71,14 @@ test: build
 	@chmod +x scripts/test_scheduler.sh
 	@vng -r v$(KERNEL_VERSION) -- bash scripts/test_scheduler.sh
 
+# Checks kernel mode's treatment of priority tasks in a guest without idle CPUs. -a, as Go does not track changes to
+# libwrapper.a, which holds the BPF object.
+.PHONY: test-priority
+test-priority: build
+	$(CGOFLAG) go test -a -c -o priority.test -ldflags="$(GO_LDFLAGS)" ./goland_core
+	@vng -r v$(KERNEL_VERSION) --cpus 4 --user root -- \
+		env QUMUN_KERNEL_TEST_OBJ=$(BASEDIR)/ebpf/main.bpf.o ./priority.test -test.v -test.run TestPriorityKernelMode
+
 .PHONY: libbpf-uapi
 libbpf-uapi: $(LIBBPF_SRC)
 	UAPIDIR=$(LIBBPF_DESTDIR) \
