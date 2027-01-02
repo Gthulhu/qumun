@@ -1710,10 +1710,10 @@ func keepRunning(p *bpfCoreTaskStruct) bool { return isQueued(p) }
 // dispatchByWeight gives cpu, which prev may still want, the waiting task with the earliest deadline.
 func dispatchByWeight(cpu int32, prev *bpfCoreTaskStruct) {
 	noteDisplaced(cpu, prev)
-	if serveStarved(sharedDSQ, cpu, true) || serveStarved(cpuToDSQ(cpu), cpu, true) {
+	if serve_starved(sharedDSQ, cpu) != 0 || serve_starved(cpuToDSQ(cpu), cpu) != 0 {
 		return
 	}
-	if dsq, _, _, ok := nextDSQ(cpu); ok && scxBpfDsqMoveToLocal(dsq, 0) {
+	if dsq := next_dsq(cpu); dsq != noDSQ && scxBpfDsqMoveToLocal(dsq, 0) {
 		return
 	}
 	// The task is gone, or cannot run here.

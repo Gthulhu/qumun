@@ -118,13 +118,26 @@ func cgroupID(cgrp *bpfCoreCgroup) uint64 {
 	return cgrp.Kn.Id
 }
 
-// syncContrib brings what c adds to its parent's total in line with whether c is active, and reports whether that made the
-// parent active or inactive. Activations and deactivations race without a lock: each swaps in the new contribution and adds
-// the difference, so the parent's total always is the sum of its parts, and then looks again whether c is active or has a new
-// weight. It ends only when it finds nothing to change, or a stale contribution would stay until the next activation. Each
-// further pass takes another change at the same moment; maxSyncPasses is for the verifier.
-func syncContrib(c, parent *cgroupCtx) bool {
-	toggled := false
+// sync_contrib brings what the cgroup id adds to its parent's total in line with whether it is active. If that made the
+// parent active or inactive, it returns the parent's ID, else 0. Activations and deactivations race without a lock: each swaps
+// in the new contribution and adds the difference, so the parent's total always is the sum of its parts, and then looks again
+// whether the cgroup is active or has a new weight. It ends only when it finds nothing to change, or a stale contribution would
+// stay until the next activation. Each further pass takes another change at the same moment; maxSyncPasses is for the verifier.
+//
+// It is a global function so that the verifier does not check all passes again for each level of the hierarchy.
+//
+//export sync_contrib
+func sync_contrib(id uint64) uint64 {
+	c := cgroups.Lookup(&id)
+	if c == nil {
+		return 0
+	}
+	parentID := c.ParentID
+	parent := cgroups.Lookup(&parentID)
+	if parent == nil {
+		return 0
+	}
+	toggled := uint64(0)
 	for i := 0; i < maxSyncPasses; i++ {
 		want := uint64(0)
 		if atomic.LoadUint64(&c.Total) != 0 {
@@ -136,7 +149,7 @@ func syncContrib(c, parent *cgroupCtx) bool {
 		}
 		total := atomic.AddUint64(&parent.Total, delta)
 		if total == 0 || total == delta {
-			toggled = true
+			toggled = parentID
 		}
 	}
 	return toggled
@@ -155,19 +168,14 @@ func add_weight(id, weight uint64) int32 {
 	if total != 0 && total != weight {
 		return 0 // c was active and still is
 	}
-	syncUp(c)
+	syncUp(id)
 	return 0
 }
 
-// syncUp brings the contributions of c and, as far as that makes them active or inactive, its ancestors up to date.
-func syncUp(c *cgroupCtx) {
-	for depth := 0; depth < maxCgroupDepth; depth++ {
-		parentID := c.ParentID
-		parent := cgroups.Lookup(&parentID)
-		if parent == nil || !syncContrib(c, parent) {
-			break
-		}
-		c = parent
+// syncUp brings the contributions of the cgroup id and, as far as that makes them active or inactive, its ancestors up to date.
+func syncUp(id uint64) {
+	for depth := 0; depth < maxCgroupDepth && id != 0; depth++ {
+		id = sync_contrib(id)
 	}
 }
 
@@ -507,6 +515,19 @@ func nextDSQ(cpu int32) (dsqID, deadline, scale uint64, ok bool) {
 	return
 }
 
+// noDSQ is what next_dsq returns if there is no task for the CPU.
+const noDSQ = ^uint64(0)
+
+// next_dsq returns only the DSQ of nextDSQ, or noDSQ. It is a global function for the same reason as serve_starved.
+//
+//export next_dsq
+func next_dsq(cpu int32) uint64 {
+	if dsqID, _, _, ok := nextDSQ(cpu); ok {
+		return dsqID
+	}
+	return noDSQ
+}
+
 func bpfKfuncScxBpfDsqMove(it *iterScxDsq, p *bpfCoreTaskStruct, dsqID, enqFlags uint64) bool
 func bpfKfuncScxBpfDispatchFromDsq(it *iterScxDsq, p *bpfCoreTaskStruct, dsqID, enqFlags uint64) bool
 
@@ -553,6 +574,17 @@ func serveStarved(dsqID uint64, cpu int32, move bool) bool {
 	}
 	bpfKfuncBpfIterScxDsqDestroy(&it)
 	return served
+}
+
+// serve_starved is serveStarved for ops.dispatch: it moves the task, and returns 1 if it did. It is a global function so that the
+// verifier does not check all that follows it in ops.dispatch again for each way through it.
+//
+//export serve_starved
+func serve_starved(dsqID uint64, cpu int32) int32 {
+	if serveStarved(dsqID, cpu, true) {
+		return 1
+	}
+	return 0
 }
 
 // extension returns for how long a task that keeps its CPU does so. In user mode it is brief, as a task that wakes up then
@@ -637,6 +669,6 @@ func goland_cgroup_set_weight(ctx unsafe.Pointer, cgrp *bpfCoreCgroup, weight ui
 		return 0
 	}
 	atomic.StoreUint64(&c.Weight, uint64(weight))
-	syncUp(c) // c may become active at the same time, and its parent with it
+	syncUp(id) // the cgroup may become active at the same time, and its parent with it
 	return 0
 }
