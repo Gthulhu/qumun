@@ -69,7 +69,7 @@ Prerequisites:
 - [TinyGo](https://tinygo.org/getting-started/install/) 0.44
 - LLVM 22+ `llvm-link`, `opt`, and `llc`, found in `/usr/lib/llvm-22/bin` or set with `LLVM_DIR`
 - Clang, libbpf, libelf, zlib, libzstd, and bpftool, for the userspace half
-- Linux kernel 6.12+ with sched_ext support, to run
+- Linux kernel 6.12.11 or later with sched_ext support, to run. Kernels 6.12 to 6.12.10 may leave a runnable task waiting while its CPU is idle ([#36](https://github.com/Gthulhu/qumun/issues/36))
 
 ## Usage
 
@@ -292,7 +292,7 @@ production workload tail latency.
 
 ### Testing the Scheduler
 
-To test the scheduler in a virtual environment using kernel v6.12.2:
+To test the scheduler in a virtual environment using kernel v6.12:
 
 ```bash
 make test
