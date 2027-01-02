@@ -8,6 +8,7 @@ package core
 import (
 	"fmt"
 	"log"
+	"log/slog"
 	"syscall"
 	"unsafe"
 
@@ -30,6 +31,7 @@ type Sched struct {
 	uei           *UeiMap
 	rodata        *RodataMap
 	structOps     *bpf.BPFMap
+	link          *bpf.BPFLink // while the scheduler is attached
 	dispatchRing  unsafe.Pointer
 	queue         chan []byte // The map containing tasks that are queued to user space from the kernel.
 	directQueue   bool
@@ -245,11 +247,19 @@ func (s *Sched) EnableSiblingCpu(lvlId, cpuId, siblingCpuId int32) error {
 }
 
 func (s *Sched) Attach() error {
-	_, err := s.structOps.AttachStructOps()
+	var err error
+	s.link, err = s.structOps.AttachStructOps()
 	return err
 }
 
+// Close detaches the scheduler first: until then it still schedules every task, but nothing dispatches them in user mode.
 func (s *Sched) Close() {
+	if s.link != nil {
+		if err := s.link.Destroy(); err != nil {
+			slog.Warn("detach the scheduler", "error", err)
+		}
+		s.link = nil
+	}
 	if s.queuedRing != nil {
 		closeQueuedRing(s.queuedRing)
 		s.queuedRing = nil
